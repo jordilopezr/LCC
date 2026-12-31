@@ -3,6 +3,7 @@ pub mod app_dirs;
 // pub mod license; removed
 pub mod gcloud;
 pub mod gcloud_bin;
+pub(crate) mod gcloud_identity;
 pub mod gcp_rest_client;
 pub mod tunnel;
 pub mod iap_tunnel;  // 27H1: native IAP TCP forwarding

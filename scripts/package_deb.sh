@@ -38,7 +38,6 @@ mkdir -p $BUILD_DIR/DEBIAN
 mkdir -p $BUILD_DIR/usr/bin
 mkdir -p $BUILD_DIR/usr/lib/$APP_NAME
 mkdir -p $BUILD_DIR/usr/share/applications
-mkdir -p $BUILD_DIR/usr/share/icons/hicolor/128x128/apps
 
 # 3. Copiar archivos de la compilación
 SOURCE_BUNDLE="build/linux/x64/release/bundle"
@@ -66,15 +65,12 @@ StartupNotify=true
 StartupWMClass=com.lightweight_cloud_connector
 EOF
 
-# 6. Icono (Usamos el logo de Flutter por defecto si no hay otro, o copiamos el del proyecto)
-# Intentamos buscar el icono en resources, si no, generamos uno dummy o copiamos el asset
-if [ -f "linux/runner/resources/app_icon.png" ]; then
-    cp "linux/runner/resources/app_icon.png" "$BUILD_DIR/usr/share/icons/hicolor/128x128/apps/$APP_NAME.png"
-else
-    # Fallback si no tienes un icono customizado aún
-    echo "⚠️ No se encontró icono personalizado, usando placeholder."
-    touch "$BUILD_DIR/usr/share/icons/hicolor/128x128/apps/$APP_NAME.png"
-fi
+# 6. Iconos: cada tamaño del set (assets/lcc-icons) en su carpeta hicolor,
+# para que el escritorio no tenga que reescalar uno solo.
+for SIZE in 128 256 512; do
+    install -Dm644 "assets/lcc-icons/png/app/lcc-app-$SIZE.png" \
+        "$BUILD_DIR/usr/share/icons/hicolor/${SIZE}x${SIZE}/apps/$APP_NAME.png" || exit 1
+done
 
 # Licencia: la GPL exige entregar su texto con cada copia del programa, y NOTICE
 # lleva el copyright y el término adicional de marca (sección 7).

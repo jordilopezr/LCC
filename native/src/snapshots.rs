@@ -38,6 +38,8 @@ pub async fn get_boot_disk_name_async(project_id: &str, zone: &str, instance_nam
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(60),
         tokio::process::Command::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args([
                 "compute", "instances", "describe",
                 instance_name,
@@ -108,6 +110,8 @@ pub async fn list_snapshots_async(project_id: &str, zone: &str, instance_name: &
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(60),
         tokio::process::Command::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args([
                 "compute", "snapshots", "list",
                 "--project", project_id,
@@ -212,6 +216,8 @@ pub async fn create_snapshot_async(
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(300),
         tokio::process::Command::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args([
                 "compute", "disks", "snapshot",
                 &disk_name,
@@ -267,6 +273,8 @@ pub async fn delete_snapshot_async(project_id: &str, snapshot_name: &str) -> Res
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(120),
         tokio::process::Command::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args([
                 "compute", "snapshots", "delete",
                 snapshot_name,
@@ -323,6 +331,8 @@ pub async fn create_disk_from_snapshot_async(
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(300),
         tokio::process::Command::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args([
                 "compute", "disks", "create",
                 new_disk_name,

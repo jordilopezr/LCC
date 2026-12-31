@@ -20,7 +20,7 @@ use std::time::Instant;
 use tracing::info;
 
 use crate::gcp_rest_client::GcpAuthClient;
-use crate::redact::redact_sensitive;
+use crate::redact::{mask_emails, redact_sensitive};
 
 // ==========================================
 // ENUMS & STRUCTS
@@ -298,6 +298,331 @@ fn with_console_alternative(details: Option<String>, console_url: &str) -> Optio
         Some(existing) => format!("{}\n\nWithout gcloud: {}", existing, console_url),
         None => format!("Without gcloud: {}", console_url),
     })
+}
+
+/// The range IAP's TCP forwarding connects from.
+const IAP_RANGE: &str = "35.235.240.0/20";
+
+/// What the firewall lets IAP reach on one port of one VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PortReach {
+    Open,
+    Closed,
+    /// A rule covers the port, but the VM could not be read, so whether the
+    /// rule applies to it (its network, target tags or service accounts) is
+    /// unknown. Never reported as open.
+    Unverified,
+    /// The VM sits on another project's network (Shared VPC): its firewall
+    /// rules live in that project, not in the one listed.
+    RulesLiveElsewhere(String),
+}
+
+/// The instance resource as one Doctor run read it, shared by the firewall
+/// and VM status rows instead of each GETting it.
+enum InstanceRead {
+    Found(serde_json::Value),
+    /// A non-success HTTP status.
+    Http(u16),
+    /// The request did not complete; the error text, not yet redacted.
+    Network(String),
+    /// Not attempted, with the row's skip reason.
+    Unavailable(&'static str),
+}
+
+/// What the firewall rules are matched against, read from the instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct VmTargets {
+    /// `projects/{project}/global/networks/{name}` of each interface.
+    networks: Vec<String>,
+    tags: Vec<String>,
+    service_accounts: Vec<String>,
+}
+
+/// `projects/{project}/global/networks/{name}` out of a network URL, whatever
+/// API host or version wrote it. GCE spells the same network several ways.
+fn network_key(url: &str) -> Option<String> {
+    url.find("projects/").map(|i| url[i..].to_string())
+}
+
+/// The project a network key belongs to.
+fn network_project(key: &str) -> Option<&str> {
+    key.strip_prefix("projects/")?.split('/').next()
+}
+
+fn vm_targets(instance: &serde_json::Value) -> VmTargets {
+    let strings = |items: Option<&Vec<serde_json::Value>>, field: Option<&str>| -> Vec<String> {
+        items
+            .map(|v| {
+                v.iter()
+                    .filter_map(|item| match field {
+                        Some(f) => item[f].as_str(),
+                        None => item.as_str(),
+                    })
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    VmTargets {
+        networks: strings(instance["networkInterfaces"].as_array(), Some("network"))
+            .iter()
+            .filter_map(|url| network_key(url))
+            .collect(),
+        tags: strings(instance["tags"]["items"].as_array(), None),
+        service_accounts: strings(instance["serviceAccounts"].as_array(), Some("email")),
+    }
+}
+
+/// Whether an `allowed` entry of `rule` lets TCP through on `port`. A rule
+/// with only `denied` entries opens nothing.
+fn allowed_covers_port(rule: &serde_json::Value, port: u16) -> bool {
+    let Some(entries) = rule["allowed"].as_array() else { return false };
+    entries.iter().any(|entry| {
+        // GCE accepts the protocol by name or by number; 6 is TCP.
+        match entry["IPProtocol"].as_str().unwrap_or("") {
+            "all" => return true,
+            "tcp" | "6" => {}
+            _ => return false,
+        }
+        let Some(ports) = entry["ports"].as_array().filter(|p| !p.is_empty()) else {
+            return true; // no ports listed: every port of the protocol
+        };
+        ports.iter().filter_map(|p| p.as_str()).any(|spec| {
+            let (low, high) = spec.split_once('-').unwrap_or((spec, spec));
+            match (low.trim().parse::<u16>(), high.trim().parse::<u16>()) {
+                (Ok(low), Ok(high)) => (low..=high).contains(&port),
+                _ => false,
+            }
+        })
+    })
+}
+
+/// Whether one of the rule's source ranges contains the whole IAP range.
+fn source_covers_iap(rule: &serde_json::Value) -> bool {
+    let parse = |cidr: &str| -> Option<(u32, u32)> {
+        let (addr, len) = cidr.split_once('/').unwrap_or((cidr, "32"));
+        let addr: std::net::Ipv4Addr = addr.parse().ok()?;
+        let len: u32 = len.parse().ok().filter(|l| *l <= 32)?;
+        Some((u32::from(addr), len))
+    };
+    let Some((iap_addr, iap_len)) = parse(IAP_RANGE) else { return false };
+    rule["sourceRanges"].as_array().is_some_and(|ranges| {
+        ranges.iter().filter_map(|r| r.as_str()).filter_map(parse).any(|(addr, len)| {
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+            len <= iap_len && addr & mask == iap_addr & mask
+        })
+    })
+}
+
+/// Whether `rule` reaches `vm`: same network, and its target tags or service
+/// accounts, when it has any, name the VM.
+fn rule_applies_to(rule: &serde_json::Value, vm: &VmTargets) -> bool {
+    let on_vm_network = rule["network"]
+        .as_str()
+        .and_then(network_key)
+        .is_some_and(|key| vm.networks.contains(&key));
+    let named = |field: &str, own: &[String]| -> Option<bool> {
+        let targets = rule[field].as_array().filter(|t| !t.is_empty())?;
+        Some(targets.iter().filter_map(|t| t.as_str()).any(|t| own.iter().any(|o| o == t)))
+    };
+    on_vm_network
+        && named("targetTags", &vm.tags)
+            .or_else(|| named("targetServiceAccounts", &vm.service_accounts))
+            .unwrap_or(true)
+}
+
+/// What the firewall rules of `project` let IAP reach on `port` of a VM.
+///
+/// `vm` is `None` when the instance could not be read; then a matching rule
+/// is `Unverified`, never `Open`.
+fn iap_reach(
+    rules: &[serde_json::Value],
+    port: u16,
+    project: &str,
+    vm: Option<&VmTargets>,
+) -> PortReach {
+    if let Some(vm) = vm {
+        let elsewhere = vm.networks.iter().filter_map(|n| network_project(n)).find(|p| *p != project);
+        let any_here = vm.networks.iter().any(|n| network_project(n) == Some(project));
+        if let (Some(host), false) = (elsewhere, any_here) {
+            return PortReach::RulesLiveElsewhere(host.to_string());
+        }
+    }
+    let mut unverified = false;
+    for rule in rules {
+        let admits = rule["direction"].as_str() == Some("INGRESS")
+            && !rule["disabled"].as_bool().unwrap_or(false)
+            && source_covers_iap(rule)
+            && allowed_covers_port(rule, port);
+        if !admits {
+            continue;
+        }
+        match vm {
+            Some(vm) if rule_applies_to(rule, vm) => return PortReach::Open,
+            Some(_) => {}
+            None => unverified = true,
+        }
+    }
+    if unverified { PortReach::Unverified } else { PortReach::Closed }
+}
+
+/// The `iap_firewall` row for what IAP reaches on each requested port.
+///
+/// `vm_network` is the name of the VM's network when it was read, so that a
+/// proposed rule lands on the right one.
+fn iap_firewall_result(
+    project: &str,
+    reaches: &[(u16, PortReach)],
+    vm_network: Option<&str>,
+    vm_is_windows: Option<bool>,
+    start: Instant,
+) -> DoctorCheckResult {
+    let ports_where = |want: fn(&PortReach) -> bool| -> Vec<u16> {
+        reaches.iter().filter(|(_, r)| want(r)).map(|(p, _)| *p).collect()
+    };
+    let listed = |ports: &[u16]| ports.iter().map(|p| port_label(*p)).collect::<Vec<_>>().join(", ");
+    let needed = needed_ports(&reaches.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vm_is_windows);
+    // A closed port the VM's system does not use is worth knowing, not a
+    // warning: proposing to open it widens what IAP reaches for nothing.
+    let (closed, closed_unused): (Vec<u16>, Vec<u16>) =
+        ports_where(|r| *r == PortReach::Closed).into_iter().partition(|p| needed.contains(p));
+    let unused_note = (!closed_unused.is_empty()).then(|| {
+        format!(
+            "Not open to IAP: {}. Only needed if you connect to this VM that way.",
+            listed(&closed_unused)
+        )
+    });
+    let with_note = |details: Option<String>| -> Option<String> {
+        match (details, unused_note.clone()) {
+            (Some(d), Some(n)) => Some(format!("{}\n\n{}", d, n)),
+            (d, n) => d.or(n),
+        }
+    };
+    let unverified = ports_where(|r| *r == PortReach::Unverified);
+    let open = ports_where(|r| *r == PortReach::Open);
+    let host = reaches.iter().find_map(|(_, r)| match r {
+        PortReach::RulesLiveElsewhere(h) => Some(h.clone()),
+        _ => None,
+    });
+
+    let mut row = DoctorCheckResult {
+        check_id: "iap_firewall".to_string(),
+        name: "IAP Firewall Rule".to_string(),
+        category: DoctorCheckCategory::IapNetwork,
+        status: DoctorCheckStatus::Warning,
+        message: String::new(),
+        details: None,
+        suggestion: None,
+        fix_command: None,
+        fix_action_id: None,
+        duration_ms: start.elapsed().as_millis() as u64,
+    };
+    if let Some(host) = host {
+        row.message = format!(
+            "This VM is on a network of project '{}' (Shared VPC): its firewall rules live there and were not checked",
+            host
+        );
+        row.suggestion = Some(format!(
+            "Check that project '{}' allows TCP from {} to the ports you connect to.",
+            host, IAP_RANGE
+        ));
+    } else if !closed.is_empty() {
+        row.message = format!("IAP cannot reach port {}", listed(&closed));
+        if !open.is_empty() {
+            row.message.push_str(&format!(" (open: {})", listed(&open)));
+        }
+        row.details = with_console_alternative(
+            Some(format!(
+                "A tunnel to a blocked port fails with 'failed to connect to backend' (4003) until a firewall rule allows TCP from {} to it.",
+                IAP_RANGE
+            )),
+            "https://console.cloud.google.com/networking/firewalls/list",
+        );
+        row.suggestion = Some(format!(
+            "Create a firewall rule allowing TCP {} from {}.",
+            closed.iter().map(u16::to_string).collect::<Vec<_>>().join(", "),
+            IAP_RANGE
+        ));
+        let name = closed.iter().map(u16::to_string).collect::<Vec<_>>().join("-");
+        let rules = closed.iter().map(|p| format!("tcp:{}", p)).collect::<Vec<_>>().join(",");
+        let network = vm_network.map(|n| format!(" --network={}", n)).unwrap_or_default();
+        row.fix_command = Some(format!(
+            "gcloud compute firewall-rules create allow-iap-{} --project={}{} --direction=INGRESS --action=ALLOW --rules={} --source-ranges={}",
+            name, project, network, rules, IAP_RANGE
+        ));
+    } else if !unverified.is_empty() {
+        row.message = format!(
+            "A firewall rule covers port {}, but the VM could not be read to confirm the rule applies to it",
+            listed(&unverified)
+        );
+        row.details = Some(
+            "A rule only reaches a VM on its own network, and only if its target tags or service accounts (when it has any) match the VM's.".to_string(),
+        );
+    } else {
+        row.status = DoctorCheckStatus::Pass;
+        row.message = format!("IAP can reach port {}", listed(&open));
+        // Not "the firewall is not the cause": only allow rules in this
+        // project's list are read. A deny rule of higher priority, or a
+        // hierarchical or network firewall policy, can still block the port.
+        row.details = Some(
+            "If a tunnel to one of these ports still fails with 'failed to connect to backend' (4003), the most likely cause is on the VM: the service is not running, or it listens only on 127.0.0.1 instead of the VM's network interface. The firewall can still be the cause if a deny rule of higher priority, or a firewall policy, blocks the port: this check reads only the allow rules.".to_string(),
+        );
+    }
+    row.details = with_note(row.details.take());
+    row
+}
+
+/// Of the ports asked about, the ones this VM's system uses: RDP on Windows,
+/// SSH elsewhere. Any other port (VNC, or the other system's) only counts as
+/// needed when the system is unknown, or when it is all that was asked.
+fn needed_ports(requested: &[u16], vm_is_windows: Option<bool>) -> Vec<u16> {
+    let Some(windows) = vm_is_windows else { return requested.to_vec() };
+    let own = if windows { 3389 } else { 22 };
+    if requested.contains(&own) {
+        vec![own]
+    } else {
+        requested.to_vec()
+    }
+}
+
+/// The ports the firewall row checks: the ones asked for, or LCC's three.
+fn ports_to_check(requested: &[u16]) -> Vec<u16> {
+    let wanted: &[u16] = if requested.is_empty() { &[22, 3389, 5900] } else { requested };
+    let mut ports = Vec::new();
+    for port in wanted {
+        if !ports.contains(port) {
+            ports.push(*port);
+        }
+    }
+    ports
+}
+
+/// One log line per row, so a "1 fail" in the summary can be traced to the
+/// row that failed without an exported report.
+///
+/// No address reaches these lines: the token row names the account, and the
+/// log is what gets pasted into reports and conversations. The report itself
+/// still shows it, where it is the user's own screen.
+fn log_rows(checks: &[DoctorCheckResult]) {
+    for check in checks {
+        let message = redact_sensitive(&check.message);
+        info!(
+            check_id = %check.check_id,
+            status = ?check.status,
+            message = %mask_emails(&message),
+            "🩺 Doctor row"
+        );
+    }
+}
+
+/// A port with what LCC uses it for, as the row shows it.
+fn port_label(port: u16) -> String {
+    match port {
+        22 => "22 (SSH)".to_string(),
+        3389 => "3389 (RDP)".to_string(),
+        5900..=5999 => format!("{} (VNC :{})", port, port - 5900),
+        _ => port.to_string(),
+    }
 }
 
 // ==========================================
@@ -926,7 +1251,7 @@ impl DoctorClient {
     // CHECK 7: IAP firewall rule
     // ==========================================
 
-    async fn check_iap_firewall(&self, project: &str) -> DoctorCheckResult {
+    async fn check_iap_firewall(&self, project: &str, instance: &InstanceRead, ports: &[u16]) -> DoctorCheckResult {
         let start = Instant::now();
         let auth = match &self.auth {
             Some(a) => a,
@@ -955,6 +1280,16 @@ impl DoctorClient {
             .build()
             .unwrap_or_default();
 
+        // What the rules are matched against. Unread, no port is called open,
+        // and the VM's system is unknown, so every port asked about counts.
+        let (vm, vm_is_windows) = match instance {
+            InstanceRead::Found(body) => (
+                Some(vm_targets(body)),
+                Some(crate::gcp_rest_client::instance_is_windows(body)),
+            ),
+            _ => (None, None),
+        };
+
         let url = format!(
             "{}/projects/{}/global/firewalls",
             self.compute_base_url, project
@@ -965,62 +1300,16 @@ impl DoctorClient {
         match resp {
             Ok(r) if r.status().is_success() => {
                 let body: serde_json::Value = r.json().await.unwrap_or_default();
-                let firewalls = body["items"].as_array();
-
-                let iap_range = "35.235.240.0/20";
-                let has_iap_rule = firewalls.map(|rules| {
-                    rules.iter().any(|rule| {
-                        let direction = rule["direction"].as_str().unwrap_or("");
-                        if direction != "INGRESS" {
-                            return false;
-                        }
-                        let disabled = rule["disabled"].as_bool().unwrap_or(false);
-                        if disabled {
-                            return false;
-                        }
-                        rule["sourceRanges"].as_array()
-                            .map(|ranges| {
-                                ranges.iter().any(|r| {
-                                    r.as_str().map(|s| s == iap_range).unwrap_or(false)
-                                })
-                            })
-                            .unwrap_or(false)
-                    })
-                }).unwrap_or(false);
-
-                if has_iap_rule {
-                    DoctorCheckResult {
-                        check_id: "iap_firewall".to_string(),
-                        name: "IAP Firewall Rule".to_string(),
-                        category: DoctorCheckCategory::IapNetwork,
-                        status: DoctorCheckStatus::Pass,
-                        message: "Firewall rule allowing IAP range (35.235.240.0/20) found".to_string(),
-                        details: None,
-                        suggestion: None,
-                        fix_command: None,
-                        fix_action_id: None,
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    }
-                } else {
-                    DoctorCheckResult {
-                        check_id: "iap_firewall".to_string(),
-                        name: "IAP Firewall Rule".to_string(),
-                        category: DoctorCheckCategory::IapNetwork,
-                        status: DoctorCheckStatus::Warning,
-                        message: "No firewall rule found for IAP range (35.235.240.0/20)".to_string(),
-                        details: with_console_alternative(
-                            Some("IAP tunneling requires a firewall rule that allows ingress from 35.235.240.0/20.".to_string()),
-                            "https://console.cloud.google.com/networking/firewalls/list",
-                        ),
-                        suggestion: Some("Create a firewall rule allowing TCP ingress from 35.235.240.0/20.".to_string()),
-                        fix_command: Some(format!(
-                            "gcloud compute firewall-rules create allow-iap --project={} --direction=INGRESS --action=ALLOW --rules=tcp:22,tcp:3389 --source-ranges=35.235.240.0/20",
-                            project
-                        )),
-                        fix_action_id: None,
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    }
-                }
+                let rules = body["items"].as_array().cloned().unwrap_or_default();
+                let reaches: Vec<(u16, PortReach)> = ports_to_check(ports)
+                    .into_iter()
+                    .map(|port| (port, iap_reach(&rules, port, project, vm.as_ref())))
+                    .collect();
+                let vm_network = vm
+                    .as_ref()
+                    .and_then(|v| v.networks.iter().find(|n| network_project(n) == Some(project)))
+                    .and_then(|n| n.rsplit('/').next());
+                iap_firewall_result(project, &reaches, vm_network, vm_is_windows, start)
             }
             Ok(r) if r.status().as_u16() == 403 => DoctorCheckResult {
                 check_id: "iap_firewall".to_string(),
@@ -1061,49 +1350,44 @@ impl DoctorClient {
         }
     }
 
-    // ==========================================
-    // CHECK 8: VM status
-    // ==========================================
-
-    async fn check_vm_status(&self, project: &str, zone: &str, instance: &str) -> DoctorCheckResult {
-        let start = Instant::now();
-        let auth = match &self.auth {
-            Some(a) => a,
-            None => return self.skipped_check(
-                "vm_status",
-                "VM Status",
-                DoctorCheckCategory::VmStatus,
-                "Skipped: no authentication available",
-                start,
-            ),
+    /// GET the instance resource once for the rows that need it.
+    async fn read_instance(&self, project: &str, zone: &str, instance: &str) -> InstanceRead {
+        let Some(auth) = &self.auth else {
+            return InstanceRead::Unavailable("Skipped: no authentication available");
         };
-
-        let token = match auth.get_access_token().await {
-            Ok(t) => t,
-            Err(_) => return self.skipped_check(
-                "vm_status",
-                "VM Status",
-                DoctorCheckCategory::VmStatus,
-                "Skipped: failed to get access token",
-                start,
-            ),
+        let Ok(token) = auth.get_access_token().await else {
+            return InstanceRead::Unavailable("Skipped: failed to get access token");
         };
-
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_default();
-
         let url = format!(
             "{}/projects/{}/zones/{}/instances/{}",
             self.compute_base_url, project, zone, instance
         );
+        match client.get(&url).bearer_auth(&token).send().await {
+            Ok(r) if r.status().is_success() => InstanceRead::Found(r.json().await.unwrap_or_default()),
+            Ok(r) => InstanceRead::Http(r.status().as_u16()),
+            Err(e) => InstanceRead::Network(e.to_string()),
+        }
+    }
 
-        let resp = client.get(&url).bearer_auth(&token).send().await;
+    // ==========================================
+    // CHECK 8: VM status
+    // ==========================================
 
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                let body: serde_json::Value = r.json().await.unwrap_or_default();
+    async fn check_vm_status(&self, project: &str, zone: &str, instance: &str, read: &InstanceRead) -> DoctorCheckResult {
+        let start = Instant::now();
+        match read {
+            InstanceRead::Unavailable(reason) => self.skipped_check(
+                "vm_status",
+                "VM Status",
+                DoctorCheckCategory::VmStatus,
+                reason,
+                start,
+            ),
+            InstanceRead::Found(body) => {
                 let status = body["status"].as_str().unwrap_or("UNKNOWN");
 
                 match status {
@@ -1163,7 +1447,7 @@ impl DoctorClient {
                     },
                 }
             }
-            Ok(r) if r.status().as_u16() == 404 => DoctorCheckResult {
+            InstanceRead::Http(code) if *code == 404 => DoctorCheckResult {
                 check_id: "vm_status".to_string(),
                 name: "VM Status".to_string(),
                 category: DoctorCheckCategory::VmStatus,
@@ -1178,25 +1462,25 @@ impl DoctorClient {
                 fix_action_id: None,
                 duration_ms: start.elapsed().as_millis() as u64,
             },
-            Ok(r) => DoctorCheckResult {
+            InstanceRead::Http(code) => DoctorCheckResult {
                 check_id: "vm_status".to_string(),
                 name: "VM Status".to_string(),
                 category: DoctorCheckCategory::VmStatus,
                 status: DoctorCheckStatus::Fail,
-                message: format!("Could not check VM status (HTTP {})", r.status()),
+                message: format!("Could not check VM status (HTTP {})", code),
                 details: None,
                 suggestion: None,
                 fix_command: None,
                 fix_action_id: None,
                 duration_ms: start.elapsed().as_millis() as u64,
             },
-            Err(e) => DoctorCheckResult {
+            InstanceRead::Network(e) => DoctorCheckResult {
                 check_id: "vm_status".to_string(),
                 name: "VM Status".to_string(),
                 category: DoctorCheckCategory::VmStatus,
                 status: DoctorCheckStatus::Fail,
                 message: "Network error checking VM status".to_string(),
-                details: Some(format!("Error: {}", redact_sensitive(&e.to_string()))),
+                details: Some(format!("Error: {}", redact_sensitive(e))),
                 suggestion: Some("Check your network connection.".to_string()),
                 fix_command: None,
                 fix_action_id: None,
@@ -1386,11 +1670,13 @@ impl DoctorClient {
     // ORCHESTRATOR: run all checks
     // ==========================================
 
+    /// `ports` are the ones the firewall row checks; empty means LCC's three.
     pub async fn run_all_checks(
         &self,
         project_id: &str,
         zone: &str,
         instance_name: &str,
+        ports: &[u16],
     ) -> DoctorReport {
         let total_start = Instant::now();
         let mut checks = Vec::new();
@@ -1443,8 +1729,11 @@ impl DoctorClient {
             checks.push(self.check_project_accessible(project_id).await);
             checks.push(self.check_compute_api_enabled(project_id).await);
             checks.push(self.check_iap_api_enabled(project_id).await);
-            checks.push(self.check_iap_firewall(project_id).await);
-            checks.push(self.check_vm_status(project_id, zone, instance_name).await);
+            // Read once: the firewall row matches rules against it and
+            // reads the VM's system from it, the status row reads its state.
+            let instance = self.read_instance(project_id, zone, instance_name).await;
+            checks.push(self.check_iap_firewall(project_id, &instance, ports).await);
+            checks.push(self.check_vm_status(project_id, zone, instance_name, &instance).await);
             checks.push(self.check_vm_guest_agent(project_id, zone, instance_name).await);
         } else {
             let skip_msg = if !has_auth {
@@ -1491,6 +1780,7 @@ impl DoctorClient {
 
         info!("🩺 Doctor complete: {} pass, {} warn, {} fail, {} skipped",
             pass_count, warning_count, fail_count, skipped_count);
+        log_rows(&checks);
 
         DoctorReport {
             checks,
@@ -1669,13 +1959,14 @@ pub async fn execute_doctor_fix(
 // PUBLIC API FUNCTIONS
 // ==========================================
 
-pub async fn run_doctor(
+pub async fn run_doctor_for_ports(
     project_id: String,
     zone: String,
     instance_name: String,
+    ports: Vec<u16>,
 ) -> Result<DoctorReport> {
     let client = DoctorClient::new();
-    Ok(client.run_all_checks(&project_id, &zone, &instance_name).await)
+    Ok(client.run_all_checks(&project_id, &zone, &instance_name, &ports).await)
 }
 
 pub fn generate_doctor_report(report: DoctorReport) -> String {
@@ -2141,4 +2432,330 @@ mod tests {
         assert_eq!(fix_route("re_authenticate"), Some(FixRoute::Reauthenticate));
         assert_eq!(fix_route("no_such_action"), None);
     }
+
+    // ---- iap_firewall: does IAP reach this port on this VM? ----
+
+    const NET: &str = "https://www.googleapis.com/compute/v1/projects/p/global/networks/default";
+
+    /// An enabled INGRESS rule from the IAP range on network `default` of `p`.
+    fn iap_rule(allowed: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "direction": "INGRESS",
+            "network": NET,
+            "sourceRanges": ["35.235.240.0/20"],
+            "allowed": allowed,
+        })
+    }
+
+    fn on_default(tags: &[&str], service_accounts: &[&str]) -> VmTargets {
+        VmTargets {
+            networks: vec!["projects/p/global/networks/default".to_string()],
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            service_accounts: service_accounts.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_rule_for_ssh_and_rdp_does_not_open_vnc() {
+        // The afternoon this exists for: tcp:22,3389 open, 5900 closed, and
+        // the Doctor used to call the firewall fine.
+        let rules = [iap_rule(serde_json::json!([{"IPProtocol": "tcp", "ports": ["22", "3389"]}]))];
+        let vm = on_default(&[], &[]);
+        assert_eq!(iap_reach(&rules, 5900, "p", Some(&vm)), PortReach::Closed);
+        assert_eq!(iap_reach(&rules, 22, "p", Some(&vm)), PortReach::Open);
+        assert_eq!(iap_reach(&rules, 3389, "p", Some(&vm)), PortReach::Open);
+    }
+
+    #[test]
+    fn allowed_ports_are_read_the_way_gce_writes_them() {
+        let cases: &[(serde_json::Value, u16, bool)] = &[
+            (serde_json::json!({"allowed": [{"IPProtocol": "tcp", "ports": ["22"]}]}), 22, true),
+            (serde_json::json!({"allowed": [{"IPProtocol": "tcp", "ports": ["22"]}]}), 5900, false),
+            (serde_json::json!({"allowed": [{"IPProtocol": "tcp", "ports": ["5900-5910"]}]}), 5901, true),
+            (serde_json::json!({"allowed": [{"IPProtocol": "tcp", "ports": ["5900-5910"]}]}), 5911, false),
+            // No ports listed means every port of that protocol.
+            (serde_json::json!({"allowed": [{"IPProtocol": "tcp"}]}), 5900, true),
+            (serde_json::json!({"allowed": [{"IPProtocol": "all"}]}), 5900, true),
+            // GCE also accepts the protocol number: 6 is TCP.
+            (serde_json::json!({"allowed": [{"IPProtocol": "6", "ports": ["5900"]}]}), 5900, true),
+            (serde_json::json!({"allowed": [{"IPProtocol": "udp", "ports": ["5900"]}]}), 5900, false),
+            // A deny rule opens nothing.
+            (serde_json::json!({"denied": [{"IPProtocol": "tcp", "ports": ["5900"]}]}), 5900, false),
+        ];
+        for (rule, port, want) in cases {
+            assert_eq!(allowed_covers_port(rule, *port), *want, "{} on port {}", rule, port);
+        }
+    }
+
+    #[test]
+    fn a_source_range_covers_iap_when_it_contains_it() {
+        let cases: &[(serde_json::Value, bool)] = &[
+            (serde_json::json!({"sourceRanges": ["35.235.240.0/20"]}), true),
+            (serde_json::json!({"sourceRanges": ["0.0.0.0/0"]}), true),
+            (serde_json::json!({"sourceRanges": ["35.235.0.0/16"]}), true),
+            (serde_json::json!({"sourceRanges": ["10.0.0.0/8", "35.235.240.0/20"]}), true),
+            // Narrower than IAP's range: only part of it gets in.
+            (serde_json::json!({"sourceRanges": ["35.235.240.0/24"]}), false),
+            (serde_json::json!({"sourceRanges": ["10.0.0.0/8"]}), false),
+            (serde_json::json!({"sourceRanges": ["2600:2d00::/32"]}), false),
+            (serde_json::json!({}), false),
+        ];
+        for (rule, want) in cases {
+            assert_eq!(source_covers_iap(rule), *want, "{}", rule);
+        }
+    }
+
+    #[test]
+    fn a_rule_that_is_off_or_outbound_opens_nothing() {
+        let mut disabled = iap_rule(serde_json::json!([{"IPProtocol": "tcp", "ports": ["5900"]}]));
+        disabled["disabled"] = serde_json::json!(true);
+        let mut egress = iap_rule(serde_json::json!([{"IPProtocol": "tcp", "ports": ["5900"]}]));
+        egress["direction"] = serde_json::json!("EGRESS");
+        let vm = on_default(&[], &[]);
+        assert_eq!(iap_reach(&[disabled], 5900, "p", Some(&vm)), PortReach::Closed);
+        assert_eq!(iap_reach(&[egress], 5900, "p", Some(&vm)), PortReach::Closed);
+    }
+
+    #[test]
+    fn a_rule_limited_to_tags_opens_only_the_vms_that_carry_them() {
+        let mut rule = iap_rule(serde_json::json!([{"IPProtocol": "tcp", "ports": ["5900"]}]));
+        rule["targetTags"] = serde_json::json!(["vnc"]);
+        let rules = [rule];
+        assert_eq!(iap_reach(&rules, 5900, "p", Some(&on_default(&["web"], &[]))), PortReach::Closed);
+        assert_eq!(iap_reach(&rules, 5900, "p", Some(&on_default(&["web", "vnc"], &[]))), PortReach::Open);
+        // Unread VM: never claim it is open.
+        assert_eq!(iap_reach(&rules, 5900, "p", None), PortReach::Unverified);
+    }
+
+    #[test]
+    fn a_rule_limited_to_service_accounts_opens_only_the_vms_that_run_as_them() {
+        let mut rule = iap_rule(serde_json::json!([{"IPProtocol": "tcp", "ports": ["5900"]}]));
+        rule["targetServiceAccounts"] = serde_json::json!(["vnc@p.iam.gserviceaccount.com"]);
+        let rules = [rule];
+        let other = on_default(&[], &["web@p.iam.gserviceaccount.com"]);
+        let same = on_default(&[], &["vnc@p.iam.gserviceaccount.com"]);
+        assert_eq!(iap_reach(&rules, 5900, "p", Some(&other)), PortReach::Closed);
+        assert_eq!(iap_reach(&rules, 5900, "p", Some(&same)), PortReach::Open);
+        assert_eq!(iap_reach(&rules, 5900, "p", None), PortReach::Unverified);
+    }
+
+    #[test]
+    fn a_rule_on_another_network_does_not_reach_the_vm() {
+        let mut rule = iap_rule(serde_json::json!([{"IPProtocol": "tcp", "ports": ["5900"]}]));
+        rule["network"] = serde_json::json!("https://www.googleapis.com/compute/v1/projects/p/global/networks/other");
+        assert_eq!(iap_reach(&[rule], 5900, "p", Some(&on_default(&[], &[]))), PortReach::Closed);
+    }
+
+    #[test]
+    fn an_unread_vm_is_never_called_open() {
+        // Even an untagged rule may sit on a network the VM is not on; without
+        // the VM there is no knowing, and a false "open" sends whoever reads
+        // it looking for the fault in the wrong place.
+        let rules = [iap_rule(serde_json::json!([{"IPProtocol": "tcp", "ports": ["5900"]}]))];
+        assert_eq!(iap_reach(&rules, 5900, "p", None), PortReach::Unverified);
+        // ...while a VM that was read gets the plain answer.
+        assert_eq!(iap_reach(&rules, 5900, "p", Some(&on_default(&[], &[]))), PortReach::Open);
+        assert_eq!(iap_reach(&[], 5900, "p", None), PortReach::Closed);
+    }
+
+    #[test]
+    fn a_vm_on_a_shared_vpc_has_its_rules_in_the_host_project() {
+        let vm = VmTargets {
+            networks: vec!["projects/host/global/networks/shared".to_string()],
+            ..VmTargets::default()
+        };
+        assert_eq!(iap_reach(&[], 5900, "p", Some(&vm)), PortReach::RulesLiveElsewhere("host".to_string()));
+    }
+
+    #[test]
+    fn the_vm_is_read_for_what_firewall_rules_match_on() {
+        let instance = serde_json::json!({
+            "tags": {"items": ["vnc", "web"]},
+            "networkInterfaces": [
+                {"network": "https://www.googleapis.com/compute/v1/projects/p/global/networks/default"},
+                {"network": "https://compute.googleapis.com/compute/beta/projects/host/global/networks/shared"}
+            ],
+            "serviceAccounts": [{"email": "vm@p.iam.gserviceaccount.com"}]
+        });
+        assert_eq!(vm_targets(&instance), VmTargets {
+            networks: vec![
+                "projects/p/global/networks/default".to_string(),
+                "projects/host/global/networks/shared".to_string(),
+            ],
+            tags: vec!["vnc".to_string(), "web".to_string()],
+            service_accounts: vec!["vm@p.iam.gserviceaccount.com".to_string()],
+        });
+        assert_eq!(vm_targets(&serde_json::json!({})), VmTargets::default());
+    }
+
+    #[test]
+    fn every_port_open_passes_and_says_where_else_a_4003_comes_from() {
+        let r = iap_firewall_result("p", &[(22, PortReach::Open), (5901, PortReach::Open)], Some("default"), None, Instant::now());
+        assert_eq!(r.status, DoctorCheckStatus::Pass);
+        assert!(r.message.contains("22") && r.message.contains("5901"), "{}", r.message);
+        // Open firewall and still 4003: the server is down or bound to loopback.
+        let details = r.details.unwrap_or_default();
+        assert!(details.contains("4003") && details.contains("127.0.0.1"), "{}", details);
+        assert_eq!(r.fix_command, None);
+    }
+
+    #[test]
+    fn a_closed_port_is_named_and_only_it_is_proposed() {
+        let r = iap_firewall_result("p", &[(22, PortReach::Open), (5901, PortReach::Closed)], Some("vpc-a"), None, Instant::now());
+        assert_eq!(r.status, DoctorCheckStatus::Warning);
+        assert!(r.message.contains("5901") && r.message.contains("VNC :1"), "{}", r.message);
+        let fix = r.fix_command.expect("a closed port gets a rule to create");
+        assert!(fix.contains("--rules=tcp:5901 "), "{}", fix);
+        assert!(!fix.contains("tcp:22"), "{}", fix);
+        assert!(fix.contains("allow-iap-5901") && fix.contains("--project=p") && fix.contains("--network=vpc-a"), "{}", fix);
+        assert!(fix.contains("--source-ranges=35.235.240.0/20"), "{}", fix);
+    }
+
+    #[test]
+    fn an_unverified_rule_is_never_a_pass() {
+        let r = iap_firewall_result("p", &[(22, PortReach::Open), (5900, PortReach::Unverified)], None, None, Instant::now());
+        assert_eq!(r.status, DoctorCheckStatus::Warning);
+        assert!(r.message.contains("5900"), "{}", r.message);
+        // Nothing to create: a rule exists, what is unknown is whether it applies.
+        assert_eq!(r.fix_command, None);
+    }
+
+    #[test]
+    fn a_shared_vpc_points_at_the_host_project() {
+        let r = iap_firewall_result("p", &[(22, PortReach::RulesLiveElsewhere("host".to_string()))], None, None, Instant::now());
+        assert_eq!(r.status, DoctorCheckStatus::Warning);
+        assert!(r.message.contains("host"), "{}", r.message);
+        assert_eq!(r.fix_command, None);
+    }
+
+
+    /// The defect: the row asked about SSH, RDP and VNC on every VM, so a
+    /// Linux VM behind Google's documented IAP rule (tcp:22 only) got a
+    /// warning and a command to open RDP and VNC to IAP — ports it does not
+    /// use, opened for nothing.
+    #[test]
+    fn a_port_the_vm_does_not_use_is_noted_not_warned() {
+        let reaches = [(22, PortReach::Open), (3389, PortReach::Closed), (5900, PortReach::Closed)];
+        let r = iap_firewall_result("p", &reaches, Some("default"), Some(false), Instant::now());
+        assert_eq!(r.status, DoctorCheckStatus::Pass, "{}", r.message);
+        assert_eq!(r.fix_command, None);
+        let details = r.details.unwrap_or_default();
+        assert!(details.contains("3389 (RDP)") && details.contains("5900"), "{}", details);
+
+        // And the mirror image on Windows.
+        let reaches = [(22, PortReach::Closed), (3389, PortReach::Open), (5900, PortReach::Closed)];
+        let r = iap_firewall_result("p", &reaches, Some("default"), Some(true), Instant::now());
+        assert_eq!(r.status, DoctorCheckStatus::Pass, "{}", r.message);
+        assert_eq!(r.fix_command, None);
+    }
+
+    #[test]
+    fn the_port_the_vm_uses_still_warns_and_only_it_is_proposed() {
+        let reaches = [(22, PortReach::Closed), (3389, PortReach::Closed), (5900, PortReach::Closed)];
+        let r = iap_firewall_result("p", &reaches, Some("default"), Some(false), Instant::now());
+        assert_eq!(r.status, DoctorCheckStatus::Warning);
+        let fix = r.fix_command.expect("the SSH port gets a rule to create");
+        assert!(fix.contains("--rules=tcp:22 "), "{}", fix);
+        assert!(!fix.contains("3389") && !fix.contains("5900"), "{}", fix);
+    }
+
+    #[test]
+    fn needed_ports_follow_the_vm_system() {
+        assert_eq!(needed_ports(&[22, 3389, 5900], Some(false)), vec![22]);
+        assert_eq!(needed_ports(&[22, 3389, 5900], Some(true)), vec![3389]);
+        // Unknown system: everything asked about counts, as before.
+        assert_eq!(needed_ports(&[22, 3389, 5900], None), vec![22, 3389, 5900]);
+        // Asked only about a port the system does not use: it was asked on purpose.
+        assert_eq!(needed_ports(&[5901], Some(false)), vec![5901]);
+    }
+
+    /// The Pass row used to say outright that the firewall was not the cause,
+    /// but only allow rules are read: a deny rule of higher priority, or a
+    /// firewall policy, can still block the port.
+    #[test]
+    fn a_pass_does_not_rule_the_firewall_out() {
+        let r = iap_firewall_result("p", &[(22, PortReach::Open)], Some("default"), Some(false), Instant::now());
+        let details = r.details.unwrap_or_default();
+        assert!(!details.contains("the firewall is not the cause"), "{}", details);
+        assert!(details.contains("deny rule"), "{}", details);
+    }
+
+    #[test]
+    fn a_vm_with_a_windows_license_is_windows() {
+        let windows = serde_json::json!({"disks": [{"licenses": [
+            "https://www.googleapis.com/compute/v1/projects/windows-cloud/global/licenses/windows-server-2022-dc"
+        ]}]});
+        let debian = serde_json::json!({"disks": [{"licenses": [
+            "https://www.googleapis.com/compute/v1/projects/debian-cloud/global/licenses/debian-12-bookworm"
+        ]}]});
+        assert!(crate::gcp_rest_client::instance_is_windows(&windows));
+        assert!(!crate::gcp_rest_client::instance_is_windows(&debian));
+        assert!(!crate::gcp_rest_client::instance_is_windows(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn the_firewall_row_checks_the_ports_it_is_asked_about() {
+        assert_eq!(ports_to_check(&[5901]), vec![5901]);
+        // In the order given, each once.
+        assert_eq!(ports_to_check(&[22, 3389, 5900, 22]), vec![22, 3389, 5900]);
+        // Asked about nothing: what LCC connects to by default.
+        assert_eq!(ports_to_check(&[]), vec![22, 3389, 5900]);
+    }
+
+
+    #[test]
+    fn every_row_is_logged_with_its_status_and_no_secret() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let row = |id: &str, status: DoctorCheckStatus, message: &str| DoctorCheckResult {
+            check_id: id.to_string(),
+            name: id.to_string(),
+            category: DoctorCheckCategory::Authentication,
+            status,
+            message: message.to_string(),
+            details: None,
+            suggestion: None,
+            fix_command: None,
+            fix_action_id: None,
+            duration_ms: 0,
+        };
+        let checks = vec![
+            row("project_accessible", DoctorCheckStatus::Pass, "Project 'p' is accessible"),
+            row("compute_api_enabled", DoctorCheckStatus::Fail, r#"HTTP 401: {"access_token": "ya29.secret123"}"#),
+            // The account is named by the token row; these lines end up pasted
+            // into reports, so the address never reaches them.
+            row("auth_native_token", DoctorCheckStatus::Pass, "Access token renewed for jane.doe@corp.example"),
+        ];
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = Captured(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || log_rows(&checks));
+
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{}", out);
+        assert!(lines[0].contains("project_accessible") && lines[0].contains("Pass"), "{}", lines[0]);
+        assert!(lines[1].contains("compute_api_enabled") && lines[1].contains("Fail"), "{}", lines[1]);
+        assert!(!out.contains("ya29.secret123"), "{}", out);
+        assert!(lines[2].contains("auth_native_token"), "{}", lines[2]);
+        assert!(!out.contains("jane.doe") && !out.contains("corp.example"), "{}", out);
+    }
+
 }

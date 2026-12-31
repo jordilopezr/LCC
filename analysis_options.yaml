@@ -1,32 +1,90 @@
-# This file configures the analyzer, which statically analyzes Dart code to
-# check for errors, warnings, and lints.
+# Static analysis configuration for LCC (Dart / Flutter layer).
 #
-# The issues identified by the analyzer are surfaced in the UI of Dart-enabled
-# IDEs (https://dart.dev/tools#ides-and-editors). The analyzer can also be
-# invoked from the command line by running `flutter analyze`.
+#   flutter analyze                 # errors + warnings are fatal
+#   flutter analyze --fatal-infos   # also fail on infos (CI target once green)
+#
+# Base ruleset: package:flutter_lints. The sections below tighten type checking
+# and add correctness / security-relevant lints on top.
+#
+# Rollout note: the codebase predates most of these rules, so `--fatal-infos`
+# is run report-only in .github/workflows/security.yml today. As each category
+# is driven to zero, promote it in the `errors:` block below and eventually
+# make the CI step blocking.
 
-# The following line activates a set of recommended lints for Flutter apps,
-# packages, and plugins designed to encourage good coding practices.
 include: package:flutter_lints/flutter.yaml
 
 analyzer:
   exclude:
+    # Generated code — never hand-edited, not our lint surface.
     - lib/l10n/gen/**
+    - lib/src/bridge/**            # flutter_rust_bridge output
+    - "**/*.g.dart"
+    - "**/*.freezed.dart"
+    - "**/*.mocks.dart"
+    - build/**
+
+  # Stricter type checking than the analyzer's defaults.
+  language:
+    strict-casts: true        # no implicit `dynamic` -> T downcasts
+    strict-inference: true    # fail when a type can't be inferred (no silent dynamic)
+    strict-raw-types: true    # no raw generic types (`List` without `<...>`)
+
+  errors:
+    # `flutter analyze` fails on errors AND warnings by default, so promoting a
+    # lint to `warning` already makes it block CI once the step is blocking.
+
+    # Async + BuildContext safety — a real crash / use-after-dispose class in
+    # Flutter desktop. Ships as `info` in flutter_lints; raise its profile.
+    use_build_context_synchronously: warning
+    unawaited_futures: warning
+    discarded_futures: warning
+
+    # Dependency hygiene: importing a package that isn't a declared dependency.
+    depend_on_referenced_packages: warning
+
+    # Not actionable as a gate.
+    todo: ignore
 
 linter:
-  # The lint rules applied to this project can be customized in the
-  # section below to disable rules from the `package:flutter_lints/flutter.yaml`
-  # included above or to enable additional rules. A list of all available lints
-  # and their documentation is published at https://dart.dev/lints.
-  #
-  # Instead of disabling a lint rule for the entire project in the
-  # section below, it can also be suppressed for a single line of code
-  # or a specific dart file by using the `// ignore: name_of_lint` and
-  # `// ignore_for_file: name_of_lint` syntax on the line or in the file
-  # producing the lint.
   rules:
-    # avoid_print: false  # Uncomment to disable the `avoid_print` rule
-    # prefer_single_quotes: true  # Uncomment to enable the `prefer_single_quotes` rule
+    # ---- Correctness -----------------------------------------------------
+    - always_use_package_imports          # no fragile ../../ imports
+    - avoid_dynamic_calls                 # dynamic dispatch hides type errors
+    - avoid_slow_async_io
+    - avoid_type_to_string                # runtime type names are not stable API
+    - cancel_subscriptions                # leaked stream subs = leaks + races
+    - close_sinks
+    - collection_methods_unrelated_type
+    - discarded_futures                   # a dropped Future usually means a missed await
+    - literal_only_boolean_expressions
+    - no_adjacent_strings_in_list
+    - no_self_assignments
+    - no_wildcard_variable_uses
+    - test_types_in_equals
+    - throw_in_finally
+    - unnecessary_statements
+    - unrelated_type_equality_checks
+    - use_build_context_synchronously
 
-# Additional information about this file can be found at
-# https://dart.dev/guides/language/analysis-options
+    # ---- Security / safety --------------------------------------------------
+    - avoid_web_libraries_in_flutter      # this is a desktop app; dart:html = mistake
+    - only_throw_errors                   # throw Error/Exception, not strings/ints
+    - secure_pubspec_urls                 # dependencies must use https / hosted
+    - avoid_returning_null_for_future
+
+    # ---- Maintainability --------------------------------------------------
+    # (Deliberately excluded as too noisy for the payoff on this codebase:
+    #  cascade_invocations, avoid_redundant_argument_values, directives_ordering.)
+    - avoid_bool_literals_in_conditional_expressions
+    - join_return_with_assignment
+    - prefer_const_constructors
+    - prefer_const_constructors_in_immutables
+    - prefer_const_declarations
+    - prefer_final_in_for_each
+    - prefer_final_locals
+    - unawaited_futures
+    - unnecessary_await_in_return
+    - unnecessary_lambdas
+    - unnecessary_parenthesis
+    - use_string_buffers
+    - use_super_parameters

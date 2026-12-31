@@ -8,6 +8,14 @@ import '../bridge/api.dart/api.dart';
 import '../bridge/api.dart/doctor.dart';
 import 'app_error.dart';
 import '../utils/open_external.dart';
+import 'package:linux_cloud_connector/src/features/settings_provider.dart';
+import 'package:linux_cloud_connector/src/features/vnc_display.dart';
+
+/// The ports the Doctor's firewall row checks for a VM: SSH, RDP, and VNC on
+/// the display remembered for it.
+Future<List<int>> doctorPorts(
+        VncDisplayNotifier displays, String vmKey) async =>
+    [22, 3389, vncPortForDisplay(await displays.displayFor(vmKey))];
 
 /// Connectivity Doctor View - Sprint 7
 ///
@@ -51,10 +59,17 @@ class _ConnectivityDoctorViewState
     });
 
     try {
-      final report = await runDoctor(
+      // displayFor waits for the stored displays; reading the provider's
+      // state here could still answer 0 and check 5900 for a VM on :1.
+      final ports = await doctorPorts(
+        ref.read(vncDisplayProvider.notifier),
+        vncVmKey(widget.projectId, widget.zone, widget.instanceName),
+      );
+      final report = await runDoctorForPorts(
         projectId: widget.projectId,
         zone: widget.zone,
         instanceName: widget.instanceName,
+        ports: ports,
       );
       if (mounted) {
         setState(() {

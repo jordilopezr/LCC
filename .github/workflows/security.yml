@@ -1,0 +1,258 @@
+name: Security & Quality
+
+# Static analysis, supply-chain audit and secret scanning for both layers of
+# LCC (Flutter/Dart in lib/, Rust in native/).
+#
+# ─────────────────────────────────────────────────────────────────────────────
+# Blocking vs report-only
+# ─────────────────────────────────────────────────────────────────────────────
+# The codebase predates these gates, so most checks start as REPORT-ONLY:
+# the step runs, writes to the job summary, but `continue-on-error: true` keeps
+# the workflow green. As each check reaches zero findings, delete its
+# `continue-on-error` line to make it blocking.
+#
+# Blocking from day one:
+#   * secret scanning (gitleaks)
+#   * cargo-deny: bans / licenses / sources
+#
+# Report-only until the backlog clears:
+#   * flutter analyze, dart format, flutter pub outdated
+#   * cargo fmt, cargo clippy
+#   * cargo-deny: advisories  (see native/deny.toml + docs/THREAT_MODEL.md)
+#   * semgrep, zizmor, actionlint, trivy/grype
+
+on:
+  push:
+    branches: [main, 27H1-Preview]
+  pull_request:
+  schedule:
+    - cron: '17 6 * * 1'   # Mondays 06:17 UTC — catch newly-published advisories
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.41.1'   # keep in sync with packaging/podman/Containerfile.ubuntu
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  # Dart / Flutter
+  # ───────────────────────────────────────────────────────────────────────────
+  dart:
+    name: Dart analyze & format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+
+      - name: dart format (report-only)
+        continue-on-error: true
+        run: |
+          dart format --output=none --set-exit-if-changed lib test \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: flutter analyze (report-only — see analysis_options.yaml rollout note)
+        continue-on-error: true
+        run: |
+          {
+            echo '### flutter analyze'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: flutter pub outdated (report-only)
+        continue-on-error: true
+        run: |
+          {
+            echo '### Outdated / vulnerable Dart dependencies'
+            echo '```'
+            flutter pub outdated --show-all 2>&1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Rust — lint & format
+  # ───────────────────────────────────────────────────────────────────────────
+  rust-lint:
+    name: Rust clippy & rustfmt
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+
+      - name: System libraries for native deps (libssh2, libsecret, openssl)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libssh2-1-dev libsecret-1-dev pkg-config
+
+      - name: cargo fmt --check (report-only)
+        continue-on-error: true
+        run: cargo fmt --all --check
+
+      - name: cargo clippy (report-only — promote to `-D warnings` once at zero)
+        continue-on-error: true
+        run: cargo clippy --all-targets --all-features 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Rust — supply chain (cargo-deny)
+  # ───────────────────────────────────────────────────────────────────────────
+  rust-supply-chain:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Blocking: forbidden crates, license allow-list, crate sources.
+      - name: cargo-deny (bans / licenses / sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: native/Cargo.toml
+          command: check
+          command-arguments: bans licenses sources
+
+      # Report-only: RustSec advisories. There is a known backlog (old
+      # google-cloud-auth / reqwest dependency chain, rsa Marvin attack).
+      # Accepted items live in native/deny.toml `[advisories] ignore`.
+      - name: cargo-deny (advisories)
+        continue-on-error: true
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: native/Cargo.toml
+          command: check
+          command-arguments: advisories
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Secret scanning — BLOCKING
+  # ───────────────────────────────────────────────────────────────────────────
+  secrets:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # scan full history, not just the tip commit
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # GITLEAKS_LICENSE only required for GitHub organisations, not user repos.
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # SAST — Semgrep (report-only)
+  # ───────────────────────────────────────────────────────────────────────────
+  semgrep:
+    name: semgrep
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write   # upload SARIF to code scanning (public repo / GHAS)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run semgrep
+        continue-on-error: true
+        run: |
+          pipx run semgrep scan \
+            --config p/rust \
+            --config p/secrets \
+            --config p/github-actions \
+            --config p/command-injection \
+            --sarif --output semgrep.sarif \
+            --metrics off
+        # Dart has no dedicated Semgrep pack — `flutter analyze` (job: dart)
+        # is the Dart static-analysis gate. Add project rules under
+        # .semgrep/ and a `--config .semgrep/` line to codify threat-model
+        # invariants (no `sh -c`, no secrets in process args, etc.).
+      - name: Upload SARIF
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # GitHub Actions workflow linting (report-only — recommend promoting)
+  # ───────────────────────────────────────────────────────────────────────────
+  workflows:
+    name: actionlint & zizmor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: actionlint
+        continue-on-error: true
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: zizmor (CI/CD security)
+        continue-on-error: true
+        run: pipx run zizmor --persona=regular .github/workflows | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # SBOM + vulnerability scan of the whole source tree (report-only)
+  # ───────────────────────────────────────────────────────────────────────────
+  sbom:
+    name: SBOM & Grype scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Scan source tree with Grype
+        continue-on-error: true
+        uses: anchore/scan-action@v7
+        with:
+          path: .
+          fail-build: false
+          output-format: table
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom-spdx
+          path: sbom.spdx.json
+          retention-days: 14

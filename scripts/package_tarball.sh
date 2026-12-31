@@ -62,10 +62,11 @@ StartupWMClass=com.lightweight_cloud_connector
 EOF
 chmod +x $BUILD_DIR/$APP_NAME/$APP_NAME.desktop
 
-# Copiar el icono
-if [ -f "linux/runner/resources/app_icon.png" ]; then
-    cp "linux/runner/resources/app_icon.png" "$BUILD_DIR/$APP_NAME/icon.png"
-fi
+# Iconos: el PKGBUILD los instala cada uno en su carpeta hicolor
+for SIZE in 128 256 512; do
+    install -Dm644 "assets/lcc-icons/png/app/lcc-app-$SIZE.png" \
+        "$BUILD_DIR/$APP_NAME/icons/lcc-$SIZE.png" || exit 1
+done
 
 # Licencia: la GPL exige entregar su texto con cada copia del programa, y NOTICE
 # lleva el copyright y el término adicional de marca (sección 7).

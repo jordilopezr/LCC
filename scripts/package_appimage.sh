@@ -44,7 +44,6 @@ rm -rf build_appimage
 mkdir -p "$APPDIR/usr/bin"
 mkdir -p "$APPDIR/usr/lib/$APP_NAME"
 mkdir -p "$APPDIR/usr/share/applications"
-mkdir -p "$APPDIR/usr/share/icons/hicolor/128x128/apps"
 
 # 3. Copiar archivos de la compilación
 SOURCE_BUNDLE="build/linux/x64/release/bundle"
@@ -84,15 +83,13 @@ EOF
 # También en la ruta estándar
 cp "$APPDIR/$APP_NAME.desktop" "$APPDIR/usr/share/applications/$APP_NAME.desktop"
 
-# 7. Icono
-if [ -f "linux/runner/resources/app_icon.png" ]; then
-    cp "linux/runner/resources/app_icon.png" "$APPDIR/$APP_NAME.png"
-    cp "linux/runner/resources/app_icon.png" "$APPDIR/usr/share/icons/hicolor/128x128/apps/$APP_NAME.png"
-else
-    echo "⚠️ No se encontró icono personalizado, usando placeholder."
-    touch "$APPDIR/$APP_NAME.png"
-    touch "$APPDIR/usr/share/icons/hicolor/128x128/apps/$APP_NAME.png"
-fi
+# 7. Iconos: el de la raíz del AppDir lo usa appimagetool; los de hicolor,
+# cada tamaño del set (assets/lcc-icons) en su carpeta.
+install -m644 "assets/lcc-icons/png/app/lcc-app-256.png" "$APPDIR/$APP_NAME.png" || exit 1
+for SIZE in 128 256 512; do
+    install -Dm644 "assets/lcc-icons/png/app/lcc-app-$SIZE.png" \
+        "$APPDIR/usr/share/icons/hicolor/${SIZE}x${SIZE}/apps/$APP_NAME.png" || exit 1
+done
 
 # Licencia: la GPL exige entregar su texto con cada copia del programa, y NOTICE
 # lleva el copyright y el término adicional de marca (sección 7).

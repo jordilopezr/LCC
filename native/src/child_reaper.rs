@@ -85,8 +85,12 @@ mod tests {
         let _ = Command::new("kill").arg(pid.to_string()).status();
 
         assert!(took < Duration::from_secs(1), "spawn_reaped blocked for {:?}", took);
+        // Alive is anything but gone (`None`), zombie (`Z`) or dead (`X`).
+        // Only `S` or `R` failed once in ten full-suite runs right after a
+        // boot: a child still paging in its binary can show another state,
+        // `D` most likely, and that says nothing about whether we waited.
         assert!(
-            matches!(state, Some('S') | Some('R')),
+            matches!(state, Some(c) if c != 'Z' && c != 'X'),
             "the client should still be running, state {:?}",
             state
         );
@@ -100,28 +104,63 @@ mod tests {
     }
 
     /// Source-level guard for the wiring, which no behavioural test can reach
-    /// without the clients installed: no RDP or database launcher may spawn
-    /// a client with a bare `.spawn()` again. A new launcher written that way
-    /// is exactly how the zombies came back.
+    /// without the programs installed: no code outside the tests may spawn a
+    /// process with a bare `.spawn()` and drop the `Child`. A new launcher
+    /// written that way is exactly how the zombies came back — three times:
+    /// the client launchers, then the browser opener, then the SSH terminal
+    /// and the file manager, which the guard did not look at.
+    ///
+    /// The only bare spawns allowed keep their `Child` and wait for it
+    /// themselves: the reaper's own, and the gcloud children `tunnel.rs`
+    /// supervises, kills and reaps. Test modules are skipped: their children
+    /// are killed and waited by the test.
     #[test]
-    fn no_client_launcher_spawns_without_reaping() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut offenders = Vec::new();
-        for dir in ["rdp_client", "db_client", "vnc_client"] {
-            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+    fn no_launcher_spawns_without_reaping() {
+        const KEEPS_ITS_CHILD: &[(&str, &str)] = &[
+            ("child_reaper.rs", "let mut child = self.spawn()?;"),
+            ("tunnel.rs", "let _ = reply.send(cmd.spawn());"),
+            ("tunnel.rs", "cmd.spawn()"),
+        ];
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
-                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                for (n, line) in text.lines().enumerate() {
-                    let code = line.split("//").next().unwrap_or("");
-                    if code.contains(".spawn()") {
-                        offenders.push(format!("{}:{}", path.display(), n + 1));
-                    }
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
                 }
             }
         }
-        assert!(offenders.is_empty(), "client launched without a reaper at:\n{}", offenders.join("\n"));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        assert!(files.len() > 20, "the scan found only {} files: wrong root?", files.len());
+
+        let mut offenders = Vec::new();
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for (n, line) in lines.iter().enumerate() {
+                // Test modules sit at the end of every file (checked when this
+                // guard was widened): stop at the first one.
+                if line.trim() == "#[cfg(test)]"
+                    && lines.get(n + 1).is_some_and(|next| next.trim_start().starts_with("mod "))
+                {
+                    break;
+                }
+                let code = line.split("//").next().unwrap_or("");
+                if !code.contains(".spawn()") {
+                    continue;
+                }
+                let allowed = KEEPS_ITS_CHILD
+                    .iter()
+                    .any(|(file, snippet)| name == *file && code.trim() == *snippet);
+                if !allowed {
+                    offenders.push(format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "process spawned without a reaper at:\n{}", offenders.join("\n"));
     }
 }

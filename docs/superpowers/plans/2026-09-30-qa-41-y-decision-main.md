@@ -14,35 +14,35 @@
 
 Es lo único de toda esta tanda que **ninguna máquina puede verificar**. Las medidas que tenemos (157–192 px de desbordamiento) salen de la fuente de `flutter test`, que es más ancha que la real. Puede que en pantalla nunca se notara nada — y saber cuál de las dos cosas es cierta también es un resultado.
 
-- [ ] Idioma en **español**, y al menos **un túnel** en la lista del gestor
-- [ ] Mira la **fila de abajo del diálogo**: *Desconectar todo*, *Limpiar zombis*, *Cerrar*
-- [ ] Mira la **fila de acciones de cada tarjeta**, sobre todo en una **en error** (ahí salen a la vez el interruptor de reconexión, *Reintentar* y *Desconectar*)
-- [ ] **Estrecha la ventana** hasta donde te resulte razonable usarla: es donde saltará si va justo
+- [ok] Idioma en **español**, y al menos **un túnel** en la lista del gestor
+- [ok] Mira la **fila de abajo del diálogo**: *Desconectar todo*, *Limpiar zombis*, *Cerrar*
+- [ok] Mira la **fila de acciones de cada tarjeta**, sobre todo en una **en error** (ahí salen a la vez el interruptor de reconexión, *Reintentar* y *Desconectar*)
+- [ok] **Estrecha la ventana** hasta donde te resulte razonable usarla: es donde saltará si va justo
 
 | | |
 |---|---|
-| Esperas | Los botones bajan de línea si no caben. Nada cortado, ninguna barra amarilla y negra |
-| Regresión | Barra de desbordamiento, texto recortado, o un botón que se sale |
+| Esperas | Los botones bajan de línea si no caben. Nada cortado, ninguna barra amarilla y negra | # no hay barras amarillas y negras, no se sobreponen#
+| Regresión | Barra de desbordamiento, texto recortado, o un botón que se sale |# funciona perfectamente. solo cuando pasas a tamaños ridiculamente pequeños se sobreponen y es normal #
 
 > Si **nunca** se ve mal ni estrechando, dilo: significaría que el problema solo existía con la fuente del test, y conviene que quede escrito.
 
 ### 1.2 Etiqueta de motor en cada entrada
 
-- [ ] Abre un túnel. Su fila debe decir qué motor lo sostiene: **Nativo** o **gcloud**
-- [ ] **Sin cerrarlo**, cambia el motor en Ajustes y abre un segundo túnel
-- [ ] Comprueba que **cada fila conserva el suyo**
+- [OK] Abre un túnel. Su fila debe decir qué motor lo sostiene: **Nativo** o **gcloud**
+- [OK] **Sin cerrarlo**, cambia el motor en Ajustes y abre un segundo túnel
+- [OK] Comprueba que **cada fila conserva el suyo**
 
 Esto último es el caso que de verdad importa: una entrada la sostiene el motor que había **cuando se creó**, no el que esté seleccionado ahora. Si las dos filas cambian a la vez, está leyendo el motor equivocado.
 
 ### 1.3 El motor en la fila en error
 
-- [ ] Fuerza un fallo de arranque — por ejemplo un puerto remoto que el firewall de IAP no abra
-- [ ] La fila roja debe decir **qué motor falló**
-- [ ] Repítelo con el otro motor y comprueba que cambia
+- [ok] Fuerza un fallo de arranque — por ejemplo un puerto remoto que el firewall de IAP no abra
+- [ok] La fila roja debe decir **qué motor falló**
+- [ok] Repítelo con el otro motor y comprueba que cambia
 
 ### 1.4 Los motores en el log de arranque
 
-- [ ] Abre la app y avísame: yo leo el log y busco la línea
+- [realizado] Abre la app y avísame: yo leo el log y busco la línea
 
 Debe aparecer algo así, justo después de `Logging system initialized`:
 
@@ -52,8 +52,8 @@ Engines in force at startup  engines="auth=native[default] tunnel=native[default
 
 Opcional, para probar el aviso de variable mal escrita:
 
-- [ ] Lánzala desde terminal con `LCC_TUNNEL_ENGINE=gcluod` y avísame
-
+- [lanzada con ambos motores] Lánzala desde terminal con `LCC_TUNNEL_ENGINE=gcluod` y avísame
+LCC_TUNNEL_ENGINE=gcluod`
 La línea debería decir `set but not understood` en esa ranura — el valor en crudo **no** se registra, a propósito.
 
 ---
@@ -62,11 +62,23 @@ La línea debería decir `set but not understood` en esa ranura — el valor en 
 
 Esto lleva pendiente desde agosto. No bloquea nada hoy, pero son los huecos que quedan.
 
-- [ ] **Item 1 — Doctor en entorno hostil.** El Doctor bajo el motor nativo, dentro de un sandbox `bwrap` sin `gcloud` ni ADC. Lo que se comprueba es que las filas de gcloud salgan en *Skipped* y no en rojo. **Nunca con `chmod`**: esa vía ya nos dio dos falsos verdes.
-- [ ] **Item 3 — Llavero caído.** Con el llavero del sistema parado, que la app lo diga en vez de fallar de forma opaca.
-- [ ] **Item 4 — Sin ninguna cuenta.** Arranque limpio, sin cuentas configuradas.
-- [ ] **Item 5 — Quedó a medias.** Repasar qué falta exactamente del criterio de corte.
-- [ ] **Item 7 — Variable de entorno forzando el motor.** Con la `.41` esto es más fácil que antes: la línea de arranque ahora dice de dónde sale cada motor, así que la comprobación es leer el log en vez de deducirlo.
+- [lanzado sin errores] **Item 1 — Doctor en entorno hostil.** El Doctor bajo el motor nativo, dentro de un sandbox `bwrap` sin `gcloud` ni ADC. Lo que se comprueba es que las filas de gcloud salgan en *Skipped* y no en rojo. **Nunca con `chmod`**: esa vía ya nos dio dos falsos verdes.
+- [no se botar el llavero] **Item 3 — Llavero caído.** Con el llavero del sistema parado, que la app lo diga en vez de fallar de forma opaca.
+- [realizado en otra vm, funciona ok] **Item 4 — Sin ninguna cuenta.** Arranque limpio, sin cuentas configuradas.
+- [cerrado] **Item 5 — Los tres selectores surten efecto sin reiniciar.** Estaba cerrado desde el **8 de septiembre**; el "a medias" era una etiqueta que nadie corrigió. La tabla de estado se escribió a las 02:24 diciendo que faltaba el reenvío por gcloud, y el reenvío ya había salido bien a las **02:22:35** — dos minutos antes. La propia sesión lo confirmó tres minutos después, pero rehízo el párrafo y no la tabla, y de ahí se arrastró a dos documentos más sin el motivo.
+
+  **Evidencia** (`app.log.2026-10-02`, un solo proceso entre las 01:20:07 y las 13:48:48, sin un reinicio en medio):
+
+  ```
+  01:20:39  Stored  tunnel=gcloud   ->  01:33:04  Tunnel established  engine="gcloud"
+  02:23:54  Stored  tunnel=native   ->  02:24:03  Tunnel established  engine="native"
+  02:24:31  Stored  tunnel=gcloud   ->  02:33:43  Tunnel established  engine="gcloud"
+  ```
+
+  Tres cambios en caliente, ida y vuelta, y el mismo túnel al 5901 saliendo una vez por cada motor. Lo estuvimos usando sin darnos cuenta: fue la prueba espalda contra espalda que desmontó la acusación al motor nativo.
+
+  *Matiz:* en la dirección hacia gcloud la prueba de auth es **negativa** — deja de aparecer la línea nativa y los listados siguen. La ruta del CLI no registra nada cuando funciona, así que no puede haber una línea afirmativa sin añadir un `debug!`.
+- [ ] **Item 7 — Variable de entorno forzando el motor.** ← **falso verde, hay que repetirlo.** Se lanzó con `LCC_TUNNEL_ENGINE=gcluod`, con las letras cambiadas. `parse_engine` solo acepta `native` y `gcloud`, y un valor que no reconoce **lo ignora y cae al fichero** en vez de fallar. Medido sobre todos los logs: en **110** resoluciones de motor registradas, el origen fue `[engine.json]` las 110 veces y `[env]` **ninguna**. Al repetirlo, lo que confirma la prueba es que la línea de arranque diga `[env]`, no que el motor sea el esperado. Con la `.41` esto es más fácil que antes: la línea de arranque ahora dice de dónde sale cada motor, así que la comprobación es leer el log en vez de deducirlo.
 
 ---
 
@@ -113,9 +125,9 @@ Ninguna es catastrófica. Las tres son cosas que tú ya sabes esquivar y un desc
 
 ### Qué tendría que ser cierto para fusionar
 
-- [ ] VNC funciona en un puerto que no sea el 5900
-- [ ] Los items de la sección 2 pasados, en particular el 1 y el 4 (entorno hostil y sin cuentas)
-- [ ] El QA de la sección 1 en verde
+- [x] VNC funciona en un puerto que no sea el 5900 — cerrado con los dos motores
+- [x] El QA de la sección 1 en verde — las cuatro subsecciones marcadas
+- [ ] Los items de la sección 2 pasados. El **5 está cerrado**; el **7 hay que repetirlo** (se probó con la variable mal escrita); el 3 sigue sin hacerse por no saber tumbar el llavero, y para eso hay receta: `busctl` con `Service.Lock`, **nunca** sondeando el daemon, que ya lo tumbó dos veces
 - [ ] Decidido qué hacer con los 4 ficheros ajenos sin commitear
 - [ ] Decidido si la clave SSH sale del metadata del proyecto
 

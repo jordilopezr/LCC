@@ -785,6 +785,7 @@
   "tunnelErrorFirewallBlocked": "Una regla de firewall está bloqueando IAP. Permita el tráfico de entrada desde 35.235.240.0/20.",
   "tunnelErrorRelayUnreachable": "No se pudo contactar con el relay de IAP. Compruebe la red o la configuración del proxy.",
   "tunnelErrorProtocolError": "Respuesta inesperada del relay de IAP.",
+  "tunnelErrorGcloudAccountMissing": "La CLI de gcloud no tiene credenciales de la cuenta con la que inició sesión en LCC, y el motor gcloud se ejecuta con esa cuenta. Ejecute 'gcloud auth login' con esa cuenta, o cambie el motor a Nativo en Ajustes.",
   "tunnelErrorBackendUnreachable": "El relay de IAP no pudo alcanzar el puerto {port} de la VM. Compruebe que una regla de firewall permita el tráfico desde 35.235.240.0/20 hacia ese puerto y que haya un servicio escuchando en él.",
   "tunnelErrorLocalPortUnavailable": "No hay ningún puerto local disponible para el túnel.",
   "tunnelErrorLocalPortInUse": "El puerto local {port} ya está en uso en este equipo. Cierre lo que lo esté ocupando o deje que la aplicación elija un puerto.",

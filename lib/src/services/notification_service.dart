@@ -37,7 +37,7 @@ class NotificationService {
     // Linux/Ubuntu initialization settings
     final initializationSettingsLinux = LinuxInitializationSettings(
       defaultActionName: 'Open notification',
-      defaultIcon: AssetsLinuxIcon('assets/icon.png'),
+      defaultIcon: AssetsLinuxIcon('assets/app_icon.png'),
     );
 
     // macOS: the plugin refuses to initialize without these. Permissions are

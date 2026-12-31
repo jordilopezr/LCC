@@ -59,9 +59,14 @@ EOF
     # Licencia (GPL) y NOTICE (copyright + término adicional de marca)
     install -Dm644 LICENSE NOTICE -t "${pkgdir}/usr/share/licenses/${pkgname}/"
 
-    # Instalar icono
-    install -d "${pkgdir}/usr/share/icons/hicolor/128x128/apps"
-    if [ -f "icon.png" ]; then
-        install -m644 "icon.png" "${pkgdir}/usr/share/icons/hicolor/128x128/apps/lightweight-cloud-connector.png"
+    # Instalar iconos: los tarballs nuevos traen icons/ con un PNG por tamaño;
+    # los anteriores, un único icon.png
+    if [ -d "icons" ]; then
+        for size in 128 256 512; do
+            install -Dm644 "icons/lcc-${size}.png" \
+                "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/lightweight-cloud-connector.png"
+        done
+    elif [ -f "icon.png" ]; then
+        install -Dm644 "icon.png" "${pkgdir}/usr/share/icons/hicolor/128x128/apps/lightweight-cloud-connector.png"
     fi
 }

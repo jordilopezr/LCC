@@ -21,6 +21,11 @@ pub enum TunnelError {
     BackendUnreachable { port: u16 },
     ProtocolError { detail: String },
     LocalPortUnavailable { port: u16 },
+    /// gcloud engine only: the gcloud CLI holds no credentials for the account
+    /// LCC is signed in with natively, which LCC passes it with `--account`.
+    /// Not the relay's doing: the fix is `gcloud auth login` with that
+    /// account, or the native engine.
+    GcloudAccountMissing,
 }
 
 impl TunnelError {
@@ -35,6 +40,7 @@ impl TunnelError {
             TunnelError::BackendUnreachable { .. } => "backend_unreachable",
             TunnelError::ProtocolError { .. } => "protocol_error",
             TunnelError::LocalPortUnavailable { .. } => "local_port_unavailable",
+            TunnelError::GcloudAccountMissing => "gcloud_account_missing",
         }
     }
 

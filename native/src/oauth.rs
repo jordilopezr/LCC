@@ -7,6 +7,7 @@
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::{Digest, Sha256};
+use crate::child_reaper::SpawnReaped;
 use std::time::Duration;
 use tracing::debug;
 
@@ -202,14 +203,45 @@ fn email_from_id_token(id_token: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("id_token has no email claim"))
 }
 
-/// Minimal page shown in the browser once the redirect has been captured.
-/// Rust-produced string; not localized this phase.
-const REDIRECT_RESPONSE: &str = "HTTP/1.1 200 OK\r\n\
+/// Page shown in the browser once the redirect has been captured, in the app's
+/// look: its icon (inlined, so the page loads nothing from anywhere), the
+/// logo's slate-to-green palette, light or dark following the system. English
+/// by default; Spanish when the browser prefers it, as the app does.
+const REDIRECT_RESPONSE: &str = concat!(
+    "HTTP/1.1 200 OK\r\n\
 Content-Type: text/html; charset=utf-8\r\n\
-Connection: close\r\n\r\n\
-<html><body style=\"font-family:sans-serif;text-align:center;padding-top:3em\">\
-<h3>Signed in to Lightweight Cloud Connector</h3>\
-<p>You can close this tab and return to the app.</p></body></html>";
+Connection: close\r\n\r\n",
+    r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lightweight Cloud Connector</title>
+<style>
+:root{--bg:#F3F5F4;--card:#FFFFFF;--text:#2B323D;--muted:#5E6873;--ok:#5A6950;--ok-bg:#E8EDE4;--line:#E2E6E3}
+@media (prefers-color-scheme:dark){:root{--bg:#121212;--card:#1E1F21;--text:#E6E8EA;--muted:#A3ABB3;--ok:#A9BC9A;--ok-bg:#2A3127;--line:#2E3134}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Cantarell,Ubuntu,sans-serif}
+.card{width:100%;max-width:420px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:36px 28px 28px;text-align:center;box-shadow:0 8px 28px rgba(0,0,0,.08)}
+.logo svg{width:96px;height:96px;display:block;margin:0 auto 12px}
+.brand{font-size:13px;letter-spacing:.04em;color:var(--muted);margin:0 0 20px}
+.ok{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;background:var(--ok-bg);color:var(--ok);font-weight:600;margin-bottom:16px}
+.ok svg{width:18px;height:18px}
+h1{font-size:20px;font-weight:600;margin:0 0 8px}
+p{margin:0;color:var(--muted)}
+</style></head><body><main class="card"><div class="logo">"#,
+    include_str!("../../assets/lcc-icons/svg/lcc-app-icon.svg"),
+    r#"</div>
+<p class="brand">Lightweight Cloud Connector</p>
+<div class="ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span id="ok">Signed in</span></div>
+<h1 id="title">You're all set</h1>
+<p id="hint">You can close this tab and return to the app.</p>
+</main>
+<script>
+if((navigator.language||"").toLowerCase().indexOf("es")===0){document.documentElement.lang="es";
+document.getElementById("ok").textContent="Sesión iniciada";
+document.getElementById("title").textContent="Todo listo";
+document.getElementById("hint").textContent="Puedes cerrar esta pestaña y volver a la aplicación.";}
+</script></body></html>"#
+);
 
 // Chromium-family browsers speculatively pre-connect sockets without ever
 // sending on them; without a per-connection bound, one such peer parks the
@@ -351,6 +383,24 @@ async fn exchange_code(code: &str, verifier: &str, redirect_uri: &str) -> Result
     })
 }
 
+/// Hand `url` to the desktop's browser, without leaving a zombie behind.
+///
+/// `opener` is the program to run; everything but the test passes `xdg-open`.
+///
+/// It used to be a bare `spawn()`. Dropping the `Child` neither kills nor
+/// reaps it, and `xdg-open` returns the instant it has handed the URL to an
+/// already-running browser — so every single sign-in left an `<defunct>`
+/// under LCC until LCC itself quit. Measured on a real machine on 2026-10-13:
+/// three zombies, one per sign-in that day. Every client launcher already
+/// went through [`SpawnReaped`]; this one was written later, for the native
+/// sign-in, and never did.
+fn open_in_browser(opener: &str, url: &str) -> anyhow::Result<u32> {
+    std::process::Command::new(opener)
+        .arg(url)
+        .spawn_reaped()
+        .map_err(|e| anyhow!("Failed to open the browser ({}): {}", opener, e))
+}
+
 /// Run the full interactive sign-in: open the browser, capture the loopback
 /// redirect and exchange the code for tokens.
 pub async fn interactive_login() -> Result<OAuthTokens> {
@@ -385,10 +435,7 @@ pub async fn interactive_login() -> Result<OAuthTokens> {
     println!("  {}", auth_url);
     // macOS has no xdg-open: `open` hands the URL to the default browser.
     let opener = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
-    std::process::Command::new(opener)
-        .arg(&auth_url)
-        .spawn()
-        .map_err(|e| anyhow!("Failed to open the browser ({}): {}", opener, e))?;
+    open_in_browser(opener, &auth_url)?;
 
     // The listener is dropped when this scope ends, on every path.
     let code = tokio::time::timeout(REDIRECT_TIMEOUT, await_redirect_code(listener, &state))
@@ -759,6 +806,19 @@ mod tests {
         assert_eq!(code, "abc123");
     }
 
+    #[test]
+    fn redirect_page_is_self_contained_and_carries_the_app_icon() {
+        let body = REDIRECT_RESPONSE.split("\r\n\r\n").nth(1).unwrap();
+        assert!(body.starts_with("<!doctype html>"));
+        // The icon is inlined, not fetched: the page must load nothing.
+        assert!(body.contains("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        for external in ["src=\"http", "href=\"http", "url(http", "@import"] {
+            assert!(!body.contains(external), "page loads an external resource: {external}");
+        }
+        assert!(body.contains("You can close this tab and return to the app."));
+        assert!(body.contains("Puedes cerrar esta pestaña y volver a la aplicación."));
+    }
+
     #[tokio::test]
     async fn silent_peer_is_dropped_after_read_timeout_then_real_redirect_succeeds() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -892,5 +952,46 @@ mod tests {
             err
         );
         assert!(err.contains("400"), "el mensaje debe conservar el status: {}", err);
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The state letter from `/proc/<pid>/stat`, or `None` once the pid is
+    /// gone — which, for our own child, means it was reaped.
+    fn proc_state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+        stat.rsplit_once(')')?.1.trim_start().chars().next()
+    }
+
+    /// The defect: the sign-in launched the browser with a bare `spawn()`, so
+    /// every sign-in left one `<defunct>` under LCC until LCC quit.
+    #[test]
+    fn opening_the_browser_leaves_no_zombie() {
+        // `true` stands in for an opener that returns at once, which is what
+        // `xdg-open` does when a browser is already running.
+        let pid = open_in_browser("true", "https://example.invalid/").expect("spawning");
+
+        let t0 = Instant::now();
+        let mut last = proc_state(pid);
+        while last.is_some() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+            last = proc_state(pid);
+        }
+        assert_eq!(last, None, "pid {} still in the process table, state {:?}", pid, last);
+    }
+
+    /// Reaping must not turn the launch into a wait: the sign-in blocks on the
+    /// redirect, not on the browser the user keeps open afterwards.
+    #[test]
+    fn opening_the_browser_does_not_wait_for_it() {
+        let t0 = Instant::now();
+        let pid = open_in_browser("sleep", "5").expect("spawning");
+        let took = t0.elapsed();
+        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+        assert!(took < Duration::from_secs(1), "the launch blocked for {:?}", took);
     }
 }

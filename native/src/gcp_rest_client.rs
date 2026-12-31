@@ -25,9 +25,24 @@ use crate::validation::{validate_gcp_url, validate_project_id, validate_zone, va
 // AUTENTICACIÓN - Versión Simplificada con Cacheo
 // ==========================================
 
+/// Whether a Compute instance runs Windows: one of its disks carries a
+/// Windows license. The same test the instance list and the Doctor use.
+pub(crate) fn instance_is_windows(instance: &serde_json::Value) -> bool {
+    instance["disks"].as_array().is_some_and(|disks| {
+        disks.iter().any(|disk| {
+            disk["licenses"].as_array().is_some_and(|licenses| {
+                licenses
+                    .iter()
+                    .any(|l| l.as_str().unwrap_or_default().to_lowercase().contains("windows"))
+            })
+        })
+    })
+}
+
 /// Gestor de autenticación para Google Cloud
 ///
 /// Usa gcloud Application Default Credentials existentes
+
 #[derive(Clone)]
 pub struct GcpAuthClient {
     credentials_path: PathBuf,
@@ -890,19 +905,7 @@ impl ComputeEngineClient {
                             })
                             .unwrap_or(false);
 
-                        // Detect Windows from disk licenses
-                        let is_windows = instance_obj["disks"]
-                            .as_array()
-                            .map(|disks| {
-                                disks.iter().any(|disk| {
-                                    disk["licenses"].as_array().map(|licenses| {
-                                        licenses.iter().any(|l| {
-                                            l.as_str().unwrap_or_default().to_lowercase().contains("windows")
-                                        })
-                                    }).unwrap_or(false)
-                                })
-                            })
-                            .unwrap_or(false);
+                        let is_windows = instance_is_windows(instance_obj);
 
                         let (internal_ip, external_ip) = instance_ips(instance_obj);
 
@@ -1045,19 +1048,7 @@ impl ComputeEngineClient {
             })
             .unwrap_or(false);
 
-        // Detect Windows from disk licenses
-        let is_windows = instance_obj["disks"]
-            .as_array()
-            .map(|disks| {
-                disks.iter().any(|disk| {
-                    disk["licenses"].as_array().map(|licenses| {
-                        licenses.iter().any(|l| {
-                            l.as_str().unwrap_or_default().to_lowercase().contains("windows")
-                        })
-                    }).unwrap_or(false)
-                })
-            })
-            .unwrap_or(false);
+        let is_windows = instance_is_windows(&instance_obj);
 
         let (internal_ip, external_ip) = instance_ips(&instance_obj);
 

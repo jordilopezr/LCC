@@ -14,6 +14,7 @@ const _codes = <String>[
   'backend_unreachable',
   'protocol_error',
   'local_port_unavailable',
+  'gcloud_account_missing',
   // Not from TunnelError::code(): raised by the UI when Rust reaps a tunnel
   // that had been working. See `markDeadTunnels`.
   'session_lost',

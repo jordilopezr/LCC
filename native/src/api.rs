@@ -897,22 +897,30 @@ pub use crate::doctor::{
 
 /// Run all connectivity doctor checks for a VM instance
 ///
-/// Executes 10 diagnostic checks grouped in 5 categories:
+/// Executes 13 diagnostic checks grouped in 5 categories:
 /// Authentication, Project/Permissions, IAP/Network, VM Status, Local Environment.
+///
+/// Renamed from `run_doctor` when `ports` was added, on purpose: frb's content
+/// hash only moves when a function appears or disappears, so a signature
+/// change alone would let a stale libnative.so decode these arguments wrong
+/// in silence. A new name makes the mismatch fail loudly at startup.
 ///
 /// # Arguments
 /// * `project_id` - GCP project ID
 /// * `zone` - Compute Engine zone
 /// * `instance_name` - VM instance name
+/// * `ports` - the ports the IAP firewall row checks (22, 3389, 5900+display);
+///   empty means those three with display 0
 ///
 /// # Returns
 /// * `DoctorReport` with all check results and summary
-pub async fn run_doctor(
+pub async fn run_doctor_for_ports(
     project_id: String,
     zone: String,
     instance_name: String,
+    ports: Vec<u16>,
 ) -> anyhow::Result<DoctorReport> {
-    crate::doctor::run_doctor(project_id, zone, instance_name).await
+    crate::doctor::run_doctor_for_ports(project_id, zone, instance_name, ports).await
 }
 
 /// Generate a Markdown report from doctor results

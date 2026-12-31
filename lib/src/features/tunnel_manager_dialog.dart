@@ -29,6 +29,10 @@ String tunnelErrorMessage(AppLocalizations l10n, String code, {String? detail}) 
       return l10n.tunnelErrorRelayUnreachable;
     case 'protocol_error':
       return l10n.tunnelErrorProtocolError;
+    // gcloud engine with a native sign-in: LCC runs gcloud as its own account
+    // and the CLI holds no credentials for it. Not the relay's doing.
+    case 'gcloud_account_missing':
+      return l10n.tunnelErrorGcloudAccountMissing;
     // Raised after the fact, not on connect: the tunnel worked and then the
     // session under it died. The wording says so, because "could not establish"
     // would send the user looking for a setup problem that never existed.

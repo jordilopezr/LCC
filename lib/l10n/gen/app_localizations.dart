@@ -4730,6 +4730,12 @@ abstract class AppLocalizations {
   /// **'Unexpected response from the IAP relay.'**
   String get tunnelErrorProtocolError;
 
+  /// No description provided for @tunnelErrorGcloudAccountMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'The gcloud CLI has no credentials for the account you are signed in to LCC with, and the gcloud engine runs as that account. Run \'gcloud auth login\' with that account, or switch the engine to Native in Settings.'**
+  String get tunnelErrorGcloudAccountMissing;
+
   /// No description provided for @tunnelErrorBackendUnreachable.
   ///
   /// In en, this message translates to:

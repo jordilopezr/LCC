@@ -86,6 +86,19 @@ pub fn redact_sensitive(input: &str) -> String {
     result
 }
 
+static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap()
+});
+
+/// Replace every e-mail address with `[EMAIL]`.
+///
+/// For log lines, which end up pasted into reports and conversations. Not
+/// part of [`redact_sensitive`]: on the user's own screen the address is
+/// theirs, and the UI keeps showing it.
+pub fn mask_emails(input: &str) -> String {
+    EMAIL.replace_all(input, "[EMAIL]").into_owned()
+}
+
 /// Redact a single value completely (for direct credential handling)
 ///
 /// Use this when you need to log that a credential exists without revealing any part of it.

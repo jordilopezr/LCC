@@ -8,6 +8,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+/// How long the accept loop waits for its sessions to say goodbye to the
+/// relay before it drops them.
+///
+/// Long enough for a Close frame over a WebSocket that is already open, which
+/// is one round trip, and short enough that a relay which never answers does
+/// not keep a tunnel entry alive. The session's own close is bounded tighter
+/// still (1 s), so this is the outer bound, not the expected cost.
+const GRACE_BEFORE_ABORT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub struct NativeTunnel {
     pub local_port: u16,
     shutdown: watch::Sender<bool>,
@@ -15,11 +24,13 @@ pub struct NativeTunnel {
 }
 
 impl NativeTunnel {
-    /// Stop accepting AND cut every session that is live right now.
+    /// Stop accepting AND end every session that is live right now.
     ///
-    /// Sessions belong to the accept loop's own `JoinSet`, so aborting the
-    /// loop drops the set and the set aborts them all: each local socket is
-    /// closed under its client and each relay WebSocket is dropped.
+    /// Sessions belong to the accept loop's own `JoinSet`. On the signal the
+    /// loop stops accepting, releases the local port at once, and gives each
+    /// live session up to [`GRACE_BEFORE_ABORT`] to send the relay a WebSocket
+    /// Close with status 1000; then it drops the set, which aborts whatever is
+    /// still running (a session in its token, connect or resume phase).
     ///
     /// It used to leave live sessions running until their client closed. LCC
     /// never closes Remmina or the VNC viewer on disconnect, so that meant an
@@ -28,17 +39,19 @@ impl NativeTunnel {
     /// also made the same "disconnect" mean two things: the gcloud engine has
     /// always cut its sessions (SIGKILL to the process group).
     ///
-    /// The cut is abrupt: the relay sees its TCP connection drop, not a
-    /// WebSocket Close frame — the same thing it sees when gcloud is killed.
-    /// Whether Google releases the VM side of the session as promptly for a
-    /// dropped connection as for a Close frame cannot be measured locally. If
-    /// sessions are ever seen lingering on the VM after a disconnect, the fix
-    /// is to have `pump` watch the shutdown signal and send the Close frame
-    /// itself (bounded by a short timeout), keeping this abort as the fallback
-    /// for the token, connect and resume phases.
+    /// Later it cut them by aborting the loop: the relay saw its TCP
+    /// connection drop with no Close frame and, measured on a real VM on
+    /// 2026-11-02, kept the VM side of the session up for minutes.
     pub fn stop(&self) {
         let _ = self.shutdown.send(true);
-        self.handle.abort();
+        // No abort here any more. Aborting in the same breath as the signal
+        // meant no session ever reached a point where it could say goodbye,
+        // and the relay kept its connection to the VM alive for minutes.
+        //
+        // The accept loop owns the sessions, so it is the one that gives them
+        // their grace and then drops the set, which aborts whatever is left.
+        // This call stays non-blocking on purpose: `stop_tunnel` is
+        // synchronous and runs on the bridge's pool with the UI behind it.
     }
 
     pub fn is_running(&self) -> bool {
@@ -117,22 +130,23 @@ async fn start_without_probe(target: TunnelTarget) -> Result<NativeTunnel, Tunne
 }
 
 fn spawn_accept_loop(target: TunnelTarget, listener: TcpListener, local_port: u16) -> NativeTunnel {
-    spawn_accept_loop_with(listener, local_port, move |socket| serve_connection(target.clone(), socket))
+    spawn_accept_loop_with(listener, local_port, move |socket, shutdown| {
+        serve_connection(target.clone(), socket, shutdown)
+    })
 }
 
 /// The accept loop, with what to do for each accepted socket passed in, so
 /// the loop's own lifecycle can be exercised without a token or a relay.
 fn spawn_accept_loop_with<F, Fut>(listener: TcpListener, local_port: u16, serve: F) -> NativeTunnel
 where
-    F: Fn(TcpStream) -> Fut + Send + 'static,
+    F: Fn(TcpStream, watch::Receiver<bool>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let (shutdown, mut rx) = watch::channel(false);
 
     let handle = tokio::spawn(async move {
-        // Owned by this task, so the sessions die with it: `stop()` aborts
-        // this task, which drops the set, which aborts every session in it.
-        // The `break` below ends up in the same place.
+        // Owned by this task, so the sessions die with it: when the task
+        // ends, dropping the set aborts every session still in it.
         let mut sessions: JoinSet<()> = JoinSet::new();
         loop {
             let accepted = tokio::select! {
@@ -157,8 +171,22 @@ where
                 }
             };
 
-            sessions.spawn(serve(socket));
+            sessions.spawn(serve(socket, rx.clone()));
         }
+
+        // Told to stop: stop accepting, and give the live sessions their
+        // grace to send the relay a Close frame. Dropping the set at the end
+        // aborts whatever did not finish, which is what used to happen to
+        // every session immediately.
+        //
+        // The port goes first, not at the end of the grace: a tunnel on a
+        // fixed local port that is reconnected within those 2 s would
+        // otherwise find it still bound and fail with LocalPortUnavailable.
+        drop(listener);
+        let _ = tokio::time::timeout(GRACE_BEFORE_ABORT, async {
+            while sessions.join_next().await.is_some() {}
+        })
+        .await;
     });
 
     NativeTunnel { local_port, shutdown, handle }
@@ -166,7 +194,11 @@ where
 
 /// One accepted local connection: a fresh token, then a relay session until
 /// either side closes.
-async fn serve_connection(target: TunnelTarget, socket: TcpStream) {
+async fn serve_connection(
+    target: TunnelTarget,
+    socket: TcpStream,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let token = match fetch_token().await {
         Ok(token) => token,
         Err(err) => {
@@ -174,7 +206,7 @@ async fn serve_connection(target: TunnelTarget, socket: TcpStream) {
             return;
         }
     };
-    if let Err(err) = run_session(target, socket, token).await {
+    if let Err(err) = run_session(target, socket, token, &mut shutdown).await {
         tracing::error!(code = err.code(), detail = ?err.detail(), "tunnel session ended with error");
     }
 }
@@ -239,25 +271,27 @@ mod tests {
     }
 
     use crate::iap_tunnel::session::test_relay::serve_with_echo_relay;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// How one session's relay WebSocket ended, once it has.
+    type EndReason = Arc<Mutex<Option<&'static str>>>;
+
     /// A tunnel whose every accepted socket is served by the real `pump`
-    /// against `echo_relay`. One flag per session, in accept order, flips
-    /// when that session's relay WebSocket ends.
-    async fn echo_tunnel() -> (NativeTunnel, Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>) {
+    /// against `echo_relay`. One cell per session, in accept order, filled
+    /// with the reason that session's relay WebSocket ended.
+    async fn echo_tunnel() -> (NativeTunnel, Arc<Mutex<Vec<EndReason>>>) {
         let listener = bind_local_port(None).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let flags: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>> = Arc::default();
-        let registry = flags.clone();
-        let tunnel = spawn_accept_loop_with(listener, port, move |socket| {
-            let closed = Arc::new(AtomicBool::new(false));
-            registry.lock().unwrap().push(closed.clone());
-            serve_with_echo_relay(socket, closed)
+        let cells: Arc<Mutex<Vec<EndReason>>> = Arc::default();
+        let registry = cells.clone();
+        let tunnel = spawn_accept_loop_with(listener, port, move |socket, shutdown| {
+            let ended: EndReason = Arc::default();
+            registry.lock().unwrap().push(ended.clone());
+            serve_with_echo_relay(socket, ended, shutdown)
         });
-        (tunnel, flags)
+        (tunnel, cells)
     }
 
     async fn echoes(app: &mut TcpStream, msg: &[u8]) -> bool {
@@ -271,15 +305,19 @@ mod tests {
         ) && buf == msg
     }
 
-    async fn wait_for(flag: &AtomicBool, within: Duration) -> bool {
+    /// The reason that session's relay WebSocket ended, or `None` if it had
+    /// not ended within `within`.
+    async fn wait_for_end(cell: &EndReason, within: Duration) -> Option<&'static str> {
         let t0 = Instant::now();
-        while !flag.load(Ordering::SeqCst) {
+        loop {
+            if let Some(reason) = *cell.lock().unwrap() {
+                return Some(reason);
+            }
             if t0.elapsed() > within {
-                return false;
+                return None;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        true
     }
 
     /// The defect: "disconnect" stopped accepting but left every live session
@@ -289,16 +327,19 @@ mod tests {
     /// engine already cut them (SIGKILL to the process group).
     #[tokio::test(flavor = "multi_thread")]
     async fn stop_cuts_the_sessions_that_are_live() {
-        let (tunnel, relay_closed) = echo_tunnel().await;
+        let (tunnel, relay_ended) = echo_tunnel().await;
         let mut app = TcpStream::connect(("127.0.0.1", tunnel.local_port)).await.unwrap();
         assert!(echoes(&mut app, b"hola").await, "the session never worked");
 
         tunnel.stop();
 
-        let closed = relay_closed.lock().unwrap()[0].clone();
-        assert!(
-            wait_for(&closed, Duration::from_secs(2)).await,
-            "the relay WebSocket stayed open after stop()"
+        let ended = relay_ended.lock().unwrap()[0].clone();
+        assert_eq!(
+            wait_for_end(&ended, Duration::from_secs(2)).await,
+            Some("close 1000"),
+            "the relay did not get gcloud's goodbye: a Close with status 1000. \
+             Measured 2026-11-04, an empty Close left the VM-side connection \
+             up for ten minutes, the same as no Close at all"
         );
         assert!(
             !echoes(&mut app, b"tras-stop").await,
@@ -306,19 +347,55 @@ mod tests {
         );
     }
 
+    /// The grace for goodbyes must not hold the local port: a tunnel on a
+    /// fixed port, reconnected right after a disconnect, binds it again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_releases_the_local_port_before_the_grace_ends() {
+        let listener = bind_local_port(None).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // A session that never answers the stop signal keeps the loop in its
+        // grace for the whole GRACE_BEFORE_ABORT.
+        let tunnel = spawn_accept_loop_with(listener, port, |socket, _shutdown| async move {
+            let _held = socket;
+            std::future::pending::<()>().await
+        });
+        let _client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        tunnel.stop();
+
+        let t0 = Instant::now();
+        let rebound = loop {
+            match bind_local_port(Some(port)).await {
+                Ok(listener) => break Some(listener),
+                Err(_) if t0.elapsed() < Duration::from_millis(500) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(_) => break None,
+            }
+        };
+        assert!(
+            rebound.is_some(),
+            "port {port} still bound 500 ms after stop(): the grace for goodbyes holds it"
+        );
+    }
+
     /// The other direction: while the tunnel runs, one client leaving must
     /// not take anyone else's session with it.
     #[tokio::test(flavor = "multi_thread")]
     async fn one_client_leaving_does_not_end_the_other_sessions() {
-        let (tunnel, relay_closed) = echo_tunnel().await;
+        let (tunnel, relay_ended) = echo_tunnel().await;
         let mut first = TcpStream::connect(("127.0.0.1", tunnel.local_port)).await.unwrap();
         let mut second = TcpStream::connect(("127.0.0.1", tunnel.local_port)).await.unwrap();
         assert!(echoes(&mut first, b"uno").await);
         assert!(echoes(&mut second, b"dos").await);
 
         drop(first);
-        let first_closed = relay_closed.lock().unwrap()[0].clone();
-        assert!(wait_for(&first_closed, Duration::from_secs(2)).await, "the first session never ended");
+        let first_ended = relay_ended.lock().unwrap()[0].clone();
+        assert!(
+            wait_for_end(&first_ended, Duration::from_secs(2)).await.is_some(),
+            "the first session never ended"
+        );
         // Give the accept loop time to notice the finished session.
         tokio::time::sleep(Duration::from_millis(100)).await;
 

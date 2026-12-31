@@ -6,6 +6,7 @@ use tracing;
 use crate::validation::{validate_project_id, validate_zone, validate_instance_name, validate_email, sanitize_zone_from_url};
 use tokio::process::Command as TokioCommand;
 use tokio::time::{timeout, Duration};
+use crate::child_reaper::SpawnReaped;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")] // gcloud JSON often uses camelCase
@@ -171,6 +172,8 @@ pub async fn get_projects_async() -> Result<Vec<GcpProject>> {
     let output = timeout(
         Duration::from_secs(10),
         TokioCommand::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args(["projects", "list", "--format=json"])
             .output()
     )
@@ -280,6 +283,8 @@ pub async fn get_instances_async(project_id: &str) -> Result<Vec<GcpInstance>> {
     let output = timeout(
         Duration::from_secs(10),
         TokioCommand::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args(["compute", "instances", "list", "--project", project_id, "--format=json"])
             .output()
     )
@@ -422,7 +427,12 @@ pub fn launch_ssh(project_id: &str, zone: &str, instance_name: &str) -> anyhow::
         .arg("--zone")
         .arg(zone)
         .arg(instance_name)
-        .spawn()
+        // Same account as LCC (see gcloud_identity). A flag, not the
+        // environment: the terminal server that runs this may not inherit it.
+        .args(crate::gcloud_identity::GcloudIdentity::current().account_arg())
+        // Reaped: gnome-terminal hands the window to gnome-terminal-server
+        // and exits at once, which left a `<defunct>` under LCC per launch.
+        .spawn_reaped()
         .map_err(|e| anyhow::anyhow!("Failed to launch terminal for SSH: {}", e))?;
 
     Ok(())
@@ -445,9 +455,13 @@ pub fn launch_sftp_browser(port: u16, username: Option<String>) -> anyhow::Resul
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let cmd_name = "xdg-open";
 
+    // Reaped, not a bare spawn: the file manager usually hands the URI to an
+    // already-running window and exits at once, and a dropped `Child` is never
+    // waited on, so each open left an `<defunct>` under LCC. Same defect the
+    // client launchers had, in the one place that is not a client.
     Command::new(cmd_name)
         .arg(&uri)
-        .spawn()
+        .spawn_reaped()
         .map_err(|e| anyhow::anyhow!("Failed to launch file manager: {}", e))?;
 
     Ok(())
@@ -473,6 +487,8 @@ pub async fn stop_instance_async(project_id: &str, zone: &str, instance_name: &s
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(120), // 2 minutes timeout for stop
         tokio::process::Command::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args(&[
                 "compute",
                 "instances",
@@ -532,6 +548,8 @@ pub async fn reset_instance_async(project_id: &str, zone: &str, instance_name: &
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(120), // 2 minutes timeout for reset
         tokio::process::Command::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args(&[
                 "compute",
                 "instances",
@@ -592,6 +610,8 @@ pub async fn get_instance_async(project_id: &str, zone: &str, instance_name: &st
     let output = timeout(
         Duration::from_secs(30),
         TokioCommand::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args([
                 "compute", "instances", "describe",
                 instance_name,
@@ -832,6 +852,8 @@ pub async fn suspend_instance_async(project_id: &str, zone: &str, instance_name:
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(120),
         tokio::process::Command::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args(&[
                 "compute", "instances", "suspend",
                 instance_name, "--zone", zone,
@@ -877,6 +899,8 @@ pub async fn resume_instance_async(project_id: &str, zone: &str, instance_name: 
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(120),
         tokio::process::Command::new(gcloud_bin)
+            // Same account as LCC: see gcloud_identity.
+            .envs(crate::gcloud_identity::GcloudIdentity::current().account_env())
             .args(&[
                 "compute", "instances", "resume",
                 instance_name, "--zone", zone,

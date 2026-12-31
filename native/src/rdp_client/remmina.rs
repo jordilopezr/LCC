@@ -109,6 +109,26 @@ fn create_remmina_config(
 
     let file_path = config_dir.join(format!("iap_{}.remmina", safe_name));
 
+    let content = profile_content(port, &safe_name, settings);
+
+    // Log security notice if password was provided but not stored
+    if settings.password.is_some() {
+        tracing::info!(
+            "Password provided but not stored in Remmina config for security. \
+             Remmina will prompt for password at connection time."
+        );
+    }
+
+    let mut file = File::create(&file_path)?;
+    file.write_all(content.as_bytes())?;
+    set_secure_permissions(&file_path)?;
+
+    Ok(file_path)
+}
+
+/// The text of the `.remmina` profile, apart from the file it goes into so it
+/// can be tested without touching the user's cache directory.
+fn profile_content(port: u16, safe_name: &str, settings: &RdpSettings) -> String {
     let ignore_cert = if settings.ignore_certificate { "1" } else { "0" };
     // colordepth=32 forces the classic True Color (32bpp) pipeline instead of
     // leaving Remmina on its GFX/AVC444 default. Without it, older Windows hosts
@@ -126,14 +146,6 @@ fn create_remmina_config(
     if let Some(u) = &settings.username { content.push_str(&format!("username={}\n", u)); }
     if let Some(d) = &settings.domain { content.push_str(&format!("domain={}\n", d)); }
 
-    // Log security notice if password was provided but not stored
-    if settings.password.is_some() {
-        tracing::info!(
-            "Password provided but not stored in Remmina config for security. \
-             Remmina will prompt for password at connection time."
-        );
-    }
-
     // Add display settings
     if settings.fullscreen {
         content.push_str("viewmode=4\n"); // viewmode=4 is fullscreen in Remmina
@@ -143,9 +155,36 @@ fn create_remmina_config(
         content.push_str("window_maximize=1\n");
     }
 
-    let mut file = File::create(&file_path)?;
-    file.write_all(content.as_bytes())?;
-    set_secure_permissions(&file_path)?;
+    content
+}
 
-    Ok(file_path)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without `colordepth`, Remmina stays on its GFX/AVC444 default and
+    /// Windows hosts reached over RDP render with degraded colors.
+    #[test]
+    fn the_profile_pins_true_color() {
+        let content = profile_content(43389, "vm", &RdpSettings::default());
+        assert!(
+            content.lines().any(|l| l == "colordepth=32"),
+            "no colordepth=32 line in:\n{}",
+            content
+        );
+    }
+
+    /// The password is asked for by Remmina at connect time; it must never
+    /// land in a file on disk.
+    #[test]
+    fn the_profile_never_carries_the_password() {
+        let settings = RdpSettings {
+            username: Some("ana".into()),
+            password: Some("s3cr3t-pw".into()),
+            ..RdpSettings::default()
+        };
+        let content = profile_content(43389, "vm", &settings);
+        assert!(content.contains("username=ana\n"));
+        assert!(!content.contains("s3cr3t-pw"), "password written to the profile:\n{}", content);
+    }
 }

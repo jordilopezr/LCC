@@ -61,7 +61,6 @@ rm -rf "$BUILD_ROOT"
 mkdir -p "$BUILDROOT/usr/bin"
 mkdir -p "$BUILDROOT/usr/lib/$APP_NAME"
 mkdir -p "$BUILDROOT/usr/share/applications"
-mkdir -p "$BUILDROOT/usr/share/icons/hicolor/128x128/apps"
 mkdir -p "$RPM_BUILD_DIR/SPECS"
 mkdir -p "$RPM_BUILD_DIR/RPMS"
 mkdir -p "$RPM_BUILD_DIR/SRPMS"
@@ -94,13 +93,11 @@ StartupNotify=true
 StartupWMClass=com.lightweight_cloud_connector
 EOF
 
-# 6. Icono
-if [ -f "linux/runner/resources/app_icon.png" ]; then
-    cp "linux/runner/resources/app_icon.png" "$BUILDROOT/usr/share/icons/hicolor/128x128/apps/$APP_NAME.png"
-else
-    echo "⚠️ No se encontró icono personalizado, usando placeholder."
-    touch "$BUILDROOT/usr/share/icons/hicolor/128x128/apps/$APP_NAME.png"
-fi
+# 6. Iconos: cada tamaño del set (assets/lcc-icons) en su carpeta hicolor
+for SIZE in 128 256 512; do
+    install -Dm644 "assets/lcc-icons/png/app/lcc-app-$SIZE.png" \
+        "$BUILDROOT/usr/share/icons/hicolor/${SIZE}x${SIZE}/apps/$APP_NAME.png" || exit 1
+done
 
 # Licencia: la GPL exige entregar su texto con cada copia del programa, y NOTICE
 # lleva el copyright y el término adicional de marca (sección 7).
@@ -140,6 +137,8 @@ cp -r %{_topdir}/BUILDROOT/${APP_NAME}-${VERSION}-${RELEASE}.${ARCH}/* %{buildro
 /usr/lib/$APP_NAME/
 /usr/share/applications/$APP_NAME.desktop
 /usr/share/icons/hicolor/128x128/apps/$APP_NAME.png
+/usr/share/icons/hicolor/256x256/apps/$APP_NAME.png
+/usr/share/icons/hicolor/512x512/apps/$APP_NAME.png
 %license /usr/share/licenses/$APP_NAME/LICENSE
 %license /usr/share/licenses/$APP_NAME/NOTICE
 

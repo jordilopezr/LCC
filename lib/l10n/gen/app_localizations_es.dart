@@ -2783,6 +2783,10 @@ class AppLocalizationsEs extends AppLocalizations {
       'Respuesta inesperada del relay de IAP.';
 
   @override
+  String get tunnelErrorGcloudAccountMissing =>
+      'La CLI de gcloud no tiene credenciales de la cuenta con la que inició sesión en LCC, y el motor gcloud se ejecuta con esa cuenta. Ejecute \'gcloud auth login\' con esa cuenta, o cambie el motor a Nativo en Ajustes.';
+
+  @override
   String tunnelErrorBackendUnreachable(String port) {
     return 'El relay de IAP no pudo alcanzar el puerto $port de la VM. Compruebe que una regla de firewall permita el tráfico desde 35.235.240.0/20 hacia ese puerto y que haya un servicio escuchando en él.';
   }

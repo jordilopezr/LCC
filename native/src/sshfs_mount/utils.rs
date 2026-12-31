@@ -6,6 +6,7 @@
 //! - File manager detection and launching
 
 use anyhow::{Result, anyhow};
+use crate::child_reaper::SpawnReaped;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing;
@@ -365,9 +366,11 @@ pub fn open_in_file_manager(path: &Path, file_manager: Option<&str>) -> Result<(
 
     tracing::info!("Opening {} in {}", path.display(), fm);
 
+    // Reaped: a file manager usually hands the path to a window that is
+    // already open and exits at once, which left a `<defunct>` under LCC.
     Command::new(&fm)
         .arg(path)
-        .spawn()
+        .spawn_reaped()
         .map_err(|e| anyhow!("Failed to open file manager {}: {}", fm, e))?;
 
     Ok(())

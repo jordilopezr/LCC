@@ -1,4 +1,5 @@
 use std::process::{Command, Child, ChildStderr, Stdio};
+use crate::gcloud_identity::GcloudIdentity;
 use std::net::{TcpListener, TcpStream};
 use anyhow::{Result, anyhow};
 use std::sync::Mutex;
@@ -334,21 +335,41 @@ fn make_ssh_forward_key(instance: &str, remote_port: u16) -> String {
     format!("sshfwd:{}:{}", instance, remote_port)
 }
 
+/// gcloud args for `compute start-iap-tunnel`. Pure, for testability.
+fn gcloud_tunnel_args(instance: &str, remote_port: u16, local: u16, zone: &str, project: &str, identity: &GcloudIdentity) -> Vec<String> {
+    let mut args = vec![
+        "compute".to_string(),
+        "start-iap-tunnel".to_string(),
+        instance.to_string(),
+        remote_port.to_string(),
+        format!("--local-host-port=localhost:{}", local),
+        "--zone".to_string(), zone.to_string(),
+        "--project".to_string(), project.to_string(),
+    ];
+    args.extend(identity.account_arg());
+    args
+}
+
 /// gcloud args for an IAP-tunneled SSH local port forward
 /// (`-L <local>:localhost:<remote> -N`). Pure, for testability.
-fn ssh_forward_args(instance: &str, zone: &str, project: &str, local: u16, remote: u16) -> Vec<String> {
-    vec![
+fn ssh_forward_args(instance: &str, zone: &str, project: &str, local: u16, remote: u16, identity: &GcloudIdentity) -> Vec<String> {
+    let mut args = vec![
         "compute".to_string(),
         "ssh".to_string(),
         instance.to_string(),
         "--tunnel-through-iap".to_string(),
         format!("--zone={}", zone),
         format!("--project={}", project),
+    ];
+    // Before `--`: everything after it goes to ssh, not to gcloud.
+    args.extend(identity.account_arg());
+    args.extend([
         "--".to_string(),
         "-L".to_string(),
         format!("{}:localhost:{}", local, remote),
         "-N".to_string(),
-    ]
+    ]);
+    args
 }
 
 pub fn start_tunnel(project: &str, zone: &str, instance: &str, remote_port: u16, local_port: Option<u16>) -> Result<Started, StartFailure> {
@@ -495,20 +516,36 @@ fn wait_for_listener(tunnel: &mut IapTunnel, attempts: u32, interval: Duration) 
 
 /// Legacy engine: spawn `gcloud compute start-iap-tunnel` and wait for the port.
 fn start_gcloud(project: &str, zone: &str, instance: &str, remote_port: u16, local_port: Option<u16>) -> Result<IapTunnel> {
+    start_gcloud_with(
+        crate::gcloud_bin::gcloud_path,
+        GcloudIdentity::current(),
+        project,
+        zone,
+        instance,
+        remote_port,
+        local_port,
+    )
+}
+
+/// [`start_gcloud`] with the executable and the identity handed in, so a test
+/// can put a fake gcloud behind the real spawn, wait and error paths (see
+/// `gcloud_child_tests`). `gcloud` is resolved where it always was, after the
+/// local port check, so which of the two failures wins is unchanged.
+fn start_gcloud_with(
+    gcloud: impl FnOnce() -> Result<std::path::PathBuf>,
+    identity: GcloudIdentity,
+    project: &str,
+    zone: &str,
+    instance: &str,
+    remote_port: u16,
+    local_port: Option<u16>,
+) -> Result<IapTunnel> {
     let port = match local_port {
         Some(p) => { ensure_local_port_available(p)?; p }
         None => get_free_port()?,
     };
-    let args: Vec<String> = vec![
-        "compute".to_string(),
-        "start-iap-tunnel".to_string(),
-        instance.to_string(),
-        remote_port.to_string(),
-        format!("--local-host-port=localhost:{}", port),
-        "--zone".to_string(), zone.to_string(),
-        "--project".to_string(), project.to_string(),
-    ];
-    let mut cmd = supervised_command(&crate::gcloud_bin::gcloud_path()?, &args);
+    let args = gcloud_tunnel_args(instance, remote_port, port, zone, project, &identity);
+    let mut cmd = supervised_command(&gcloud()?, &args);
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = spawn_supervised(cmd)
         .map_err(|e| anyhow!("Failed to spawn gcloud tunnel: {}", e))?;
@@ -524,10 +561,11 @@ fn start_gcloud(project: &str, zone: &str, instance: &str, remote_port: u16, loc
             instance,
             remote_port,
             local_port = port,
+            identity = %identity,
             stderr = %describe_stderr(&stderr),
             "gcloud tunnel exited before it could listen"
         );
-        return Err(anyhow!("gcloud tunnel failed: {}", stderr));
+        return Err(gcloud_tunnel_error(&stderr, remote_port, format!("gcloud tunnel failed: {}", stderr)));
     }
     let outcome = wait_for_listener(&mut tunnel, 20, Duration::from_millis(500));
     if outcome == WaitOutcome::Listening {
@@ -548,10 +586,60 @@ fn start_gcloud(project: &str, zone: &str, instance: &str, remote_port: u16, loc
         local_port = port,
         seconds = 10,
         reason = outcome.reason(),
+        identity = %identity,
         stderr = %describe_stderr(&stderr),
         "gcloud tunnel never listened on the local port"
     );
-    Err(anyhow!("gcloud tunnel {} (port {} never listened): {}", outcome.reason(), port, stderr))
+    Err(gcloud_tunnel_error(
+        &stderr,
+        remote_port,
+        format!("gcloud tunnel {} (port {} never listened): {}", outcome.reason(), port, stderr),
+    ))
+}
+
+/// The error a failed `start-iap-tunnel` becomes.
+///
+/// A relay close 4003 is typed as the native engine types it
+/// (`iap_tunnel::session::close_code_to_error`), so the user reads which port
+/// to look at instead of "unexpected response from the relay". The port is the
+/// remote one that was asked for, not one parsed out of gcloud's prose.
+/// Everything else stays the untyped message it always was.
+fn gcloud_tunnel_error(stderr: &str, remote_port: u16, untyped: String) -> anyhow::Error {
+    if stderr_has_relay_close_code(stderr, "4003") {
+        return anyhow::Error::new(crate::iap_tunnel::TunnelError::BackendUnreachable { port: remote_port });
+    }
+    gcloud_child_error(stderr, untyped)
+}
+
+/// The error any failed gcloud child becomes, when nothing more specific
+/// applies.
+///
+/// gcloud refusing the `--account` LCC forced, because the CLI holds no
+/// credentials for it, is typed: left untyped it reached the user as
+/// "unexpected response from the IAP relay", blaming Google's relay for a
+/// missing `gcloud auth login`. Matched on gcloud's own wording, which names
+/// the account in brackets before it.
+fn gcloud_child_error(stderr: &str, untyped: String) -> anyhow::Error {
+    if stderr.contains("does not have any valid credentials") {
+        return anyhow::Error::new(crate::iap_tunnel::TunnelError::GcloudAccountMissing);
+    }
+    anyhow!(untyped)
+}
+
+/// Whether gcloud's stderr carries the relay close `code`.
+///
+/// gcloud prints a close as `[<code>: <reason>]` (`'%r: %r'` inside
+/// `Error while connecting [%s]` in its `iap_tunnel_websocket*.py`). Only that
+/// bracket-number-colon shape is matched, not the wording around it, which
+/// changes between releases — and not a bare number, which on a tunnel to
+/// remote port 4003 is the port.
+fn stderr_has_relay_close_code(stderr: &str, code: &str) -> bool {
+    stderr.split('[').skip(1).any(|after| {
+        after
+            .trim_start()
+            .strip_prefix(code)
+            .is_some_and(|rest| rest.trim_start().starts_with(':'))
+    })
 }
 
 /// Spawn the managed gcloud-ssh forward child, mirroring `start_gcloud`.
@@ -560,7 +648,8 @@ fn spawn_ssh_forward(project: &str, zone: &str, instance: &str, remote_port: u16
         Some(p) => { ensure_local_port_available(p)?; p }
         None => get_free_port()?,
     };
-    let args = ssh_forward_args(instance, zone, project, local, remote_port);
+    let identity = GcloudIdentity::current();
+    let args = ssh_forward_args(instance, zone, project, local, remote_port, &identity);
     let mut cmd = supervised_command(&crate::gcloud_bin::gcloud_path()?, &args);
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = spawn_supervised(cmd)
@@ -575,10 +664,11 @@ fn spawn_ssh_forward(project: &str, zone: &str, instance: &str, remote_port: u16
             instance,
             remote_port,
             local_port = local,
+            identity = %identity,
             stderr = %describe_stderr(&stderr),
             "gcloud ssh forward exited before it could listen"
         );
-        return Err(anyhow!("ssh forward failed: {}", stderr));
+        return Err(gcloud_child_error(&stderr, format!("ssh forward failed: {}", stderr)));
     }
     // gcloud ssh may provision keys / do a first connection: allow up to ~20s.
     let outcome = wait_for_listener(&mut tunnel, 40, Duration::from_millis(500));
@@ -596,10 +686,14 @@ fn spawn_ssh_forward(project: &str, zone: &str, instance: &str, remote_port: u16
         local_port = local,
         seconds = 20,
         reason = outcome.reason(),
+        identity = %identity,
         stderr = %describe_stderr(&stderr),
         "gcloud ssh forward never listened on the local port"
     );
-    Err(anyhow!("ssh forward {} (port {} never listened): {}", outcome.reason(), local, stderr))
+    Err(gcloud_child_error(
+        &stderr,
+        format!("ssh forward {} (port {} never listened): {}", outcome.reason(), local, stderr),
+    ))
 }
 
 /// Render a child's drained stderr for a log line.
@@ -608,11 +702,14 @@ fn spawn_ssh_forward(project: &str, zone: &str, instance: &str, remote_port: u16
 /// "nobody captured the pipe" look identical in a log otherwise — and an empty
 /// stderr from a gcloud failure is itself a finding worth being able to state.
 /// Redacted: gcloud's own diagnostics can echo tokens.
+///
+/// And masked: with `--account` forced, gcloud's refusal of an account it holds
+/// no credentials for names the address.
 fn describe_stderr(stderr: &str) -> String {
     if stderr.trim().is_empty() {
         return "(empty)".to_string();
     }
-    crate::redact::redact_sensitive(stderr)
+    crate::redact::mask_emails(&crate::redact::redact_sensitive(stderr))
 }
 
 /// Start (or reuse) an SSH port-forward. Registered in TUNNELS under a
@@ -1374,7 +1471,7 @@ mod ssh_forward_tests {
 
     #[test]
     fn args_have_tunnel_through_iap_and_L_and_N() {
-        let args = ssh_forward_args("vm1", "us-central1-a", "proj", 5000, 8443);
+        let args = ssh_forward_args("vm1", "us-central1-a", "proj", 5000, 8443, &super::GcloudIdentity::CliActive);
         assert_eq!(
             args,
             vec![
@@ -1429,5 +1526,385 @@ mod local_port_tests {
             .expect("a busy local port must be a TunnelError, not a bare anyhow message");
         assert_eq!(typed.code(), "local_port_unavailable");
         assert_eq!(typed.detail(), Some(port.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod gcloud_identity_tests {
+    use super::{describe_stderr, gcloud_tunnel_args, ssh_forward_args};
+    use crate::gcloud_identity::gcloud_identity;
+    use crate::oauth::AuthEngine;
+
+    fn native(email: &str) -> super::GcloudIdentity {
+        gcloud_identity(AuthEngine::Native, Some(email.to_string()))
+    }
+
+    fn has_account_flag(args: &[String]) -> bool {
+        args.iter().any(|a| a.starts_with("--account"))
+    }
+
+    /// The 403 that took five days to untangle: LCC signed in natively as one
+    /// account, the gcloud child running as whatever the CLI had active. Under
+    /// the native engine the child runs as LCC's own account.
+    #[test]
+    fn a_native_session_puts_its_account_on_the_tunnel() {
+        assert_eq!(
+            gcloud_tunnel_args("vm1", 3389, 5000, "us-central1-a", "proj", &native("jane@corp.example")),
+            vec![
+                "compute", "start-iap-tunnel", "vm1", "3389",
+                "--local-host-port=localhost:5000",
+                "--zone", "us-central1-a",
+                "--project", "proj",
+                "--account=jane@corp.example",
+            ]
+        );
+    }
+
+    /// `gcloud compute ssh` resolves its identity the same way, so the forward
+    /// had the same hole.
+    #[test]
+    fn a_native_session_puts_its_account_on_the_ssh_forward() {
+        assert_eq!(
+            ssh_forward_args("vm1", "us-central1-a", "proj", 5000, 8443, &native("jane@corp.example")),
+            vec![
+                "compute", "ssh", "vm1",
+                "--tunnel-through-iap",
+                "--zone=us-central1-a",
+                "--project=proj",
+                "--account=jane@corp.example",
+                "--",
+                "-L", "5000:localhost:8443",
+                "-N",
+            ]
+        );
+    }
+
+    /// Under the gcloud engine the CLI's active account is the one LCC itself
+    /// uses for tokens, so forcing anything would create the mismatch instead
+    /// of removing it — even if a native account is still on file.
+    #[test]
+    fn under_the_gcloud_engine_the_cli_account_is_left_alone() {
+        let id = gcloud_identity(AuthEngine::Gcloud, Some("jane@corp.example".to_string()));
+        let tunnel = gcloud_tunnel_args("vm1", 3389, 5000, "z", "p", &id);
+        let forward = ssh_forward_args("vm1", "z", "p", 5000, 8443, &id);
+        assert!(!has_account_flag(&tunnel), "{:?}", tunnel);
+        assert!(!has_account_flag(&forward), "{:?}", forward);
+    }
+
+    /// No native account means there is nothing to force: an empty
+    /// `--account=` would be an invented identity, not LCC's.
+    #[test]
+    fn no_native_account_means_no_account_flag() {
+        for active in [None, Some(String::new()), Some("   ".to_string())] {
+            let id = gcloud_identity(AuthEngine::Native, active.clone());
+            let args = gcloud_tunnel_args("vm1", 3389, 5000, "z", "p", &id);
+            assert!(!has_account_flag(&args), "{:?} -> {:?}", active, args);
+        }
+    }
+
+    /// The failure log says which identity the child ran as — and never the
+    /// address: these lines end up pasted into reports and conversations.
+    #[test]
+    fn the_identity_in_a_log_line_never_names_the_address() {
+        let forced = native("jane.doe@corp.example").to_string();
+        let cli = gcloud_identity(AuthEngine::Gcloud, None).to_string();
+        assert!(!forced.contains("jane") && !forced.contains("corp.example"), "{}", forced);
+        assert_ne!(forced, cli);
+    }
+
+    /// With `--account` forced, an account the CLI has no credentials for
+    /// fails with gcloud naming it on stderr. That stderr goes to the log.
+    #[test]
+    fn gcloud_stderr_reaches_the_log_without_the_address() {
+        let stderr = "ERROR: (gcloud.compute.start-iap-tunnel) Your current active account \
+                      [jane.doe@corp.example] does not have any valid credentials";
+        let out = describe_stderr(stderr);
+        assert!(!out.contains("jane.doe") && !out.contains("corp.example"), "{}", out);
+        assert!(out.contains("does not have any valid credentials"), "{}", out);
+    }
+}
+
+#[cfg(test)]
+mod gcloud_failure_tests {
+    use super::gcloud_tunnel_error;
+    use crate::iap_tunnel::TunnelError;
+
+    /// The stderr seen on 2026-10-13 tunnelling to display 2 of a VM with
+    /// nothing listening on 5902.
+    const REFUSED_5902: &str = "ERROR: (gcloud.compute.start-iap-tunnel) While checking if a \
+        connection can be made: Error while connecting [4003: 'failed to connect to backend']. \
+        (Failed to connect to port 5902)";
+
+    fn typed(err: &anyhow::Error) -> Option<&TunnelError> {
+        err.downcast_ref::<TunnelError>()
+    }
+
+    /// The relay's 4003, as gcloud prints it, is the same failure the native
+    /// engine reports from the close code: the remote port, not "unexpected
+    /// response from the relay".
+    #[test]
+    fn a_4003_on_gcloud_stderr_names_the_remote_port() {
+        let err = gcloud_tunnel_error(REFUSED_5902, 5902, "untyped".into());
+        assert_eq!(typed(&err), Some(&TunnelError::BackendUnreachable { port: 5902 }));
+    }
+
+    /// The port in the message is the one that was asked for on the VM, never
+    /// read back out of gcloud's prose, which is free to change between
+    /// versions; only the code is recognised.
+    #[test]
+    fn the_code_is_recognised_without_gcloud_prose_around_it() {
+        let err = gcloud_tunnel_error("Error while connecting [ 4003 : 'x' ].", 3389, "untyped".into());
+        assert_eq!(typed(&err), Some(&TunnelError::BackendUnreachable { port: 3389 }));
+    }
+
+    /// Tunnelling to remote port 4003 and failing for another reason puts
+    /// "4003" on stderr as a port, not as the relay's close code.
+    #[test]
+    fn port_4003_failing_for_another_reason_is_not_a_4003() {
+        let stderr = "ERROR: (gcloud.compute.start-iap-tunnel) While checking if a connection \
+                      can be made: Error while connecting [4033: 'not authorized']. \
+                      (Failed to connect to port 4003)";
+        let err = gcloud_tunnel_error(stderr, 4003, "untyped".into());
+        assert_eq!(typed(&err), None);
+        assert_eq!(err.to_string(), "untyped");
+    }
+
+    /// gcloud brackets the local port too ("Listening on port [4003]."), and a
+    /// local port is not the relay's verdict on the remote one.
+    #[test]
+    fn a_bracketed_local_port_is_not_a_4003() {
+        for stderr in [
+            "Listening on port [4003].\nERROR: something else",
+            "Listening on port [40031].\nERROR: something else",
+        ] {
+            let err = gcloud_tunnel_error(stderr, 5902, "untyped".into());
+            assert_eq!(typed(&err), None, "{}", stderr);
+        }
+    }
+
+    /// Synthetic, not a stderr gcloud is known to print: it pins the intent of
+    /// the guard, that a code counts only where gcloud puts one, inside the
+    /// brackets. Text before the first `[` is gcloud's prose or a line from
+    /// whatever ran around it, and "4003: …" there is not the relay's close.
+    #[test]
+    fn a_code_counts_only_inside_brackets() {
+        let err = gcloud_tunnel_error("4003: 'failed to connect to backend'", 5902, "untyped".into());
+        assert_eq!(typed(&err), None);
+    }
+
+    /// Anything else keeps the untyped message, stderr included, as before.
+    #[test]
+    fn other_failures_stay_untyped() {
+        let err = gcloud_tunnel_error("ERROR: something else", 5902, "gcloud tunnel failed: x".into());
+        assert_eq!(typed(&err), None);
+        assert_eq!(err.to_string(), "gcloud tunnel failed: x");
+    }
+
+    /// The defect: with `--account` forced, a gcloud CLI holding no
+    /// credentials for LCC's account refused clearly on stderr, and the user
+    /// read "unexpected response from the IAP relay".
+    #[test]
+    fn a_forced_account_gcloud_has_no_credentials_for_is_typed() {
+        let stderr = "ERROR: (gcloud.compute.start-iap-tunnel) Your current active account \
+                      [jane.doe@corp.example] does not have any valid credentials\n\
+                      Please run:\n\n  $ gcloud auth login";
+        for err in [
+            gcloud_tunnel_error(stderr, 3389, "untyped".into()),
+            super::gcloud_child_error(stderr, "ssh forward failed: x".into()),
+        ] {
+            assert_eq!(
+                err.downcast_ref::<crate::iap_tunnel::TunnelError>().map(|e| e.code()),
+                Some("gcloud_account_missing"),
+                "{}",
+                err
+            );
+            // The code alone reaches the UI: no address in it.
+            assert!(!err.to_string().contains("jane.doe"), "{}", err);
+        }
+    }
+}
+
+/// The gcloud engine's failure path end to end, with a fake gcloud: the real
+/// spawn under the death trap, the real wait, the real stderr drain. What the
+/// unit tests above cannot see is the wiring in `start_gcloud_with` — which of
+/// its two ports reaches the error — and there the local one sits in a
+/// variable called plain `port`, one keystroke away. These fail if either
+/// error site passes it.
+///
+/// They need only `/bin/sh`, so they run with the suite: no gcloud, no
+/// network, no account.
+#[cfg(all(test, unix))]
+mod gcloud_child_tests {
+    use super::{start_gcloud_with, GcloudIdentity};
+    use crate::iap_tunnel::TunnelError;
+    use std::path::PathBuf;
+
+    const REMOTE: u16 = 5902;
+
+    /// What the fake prints on stderr before exiting non-zero.
+    enum Says {
+        /// The relay's 4003, worded as gcloud 586 words it, naming the port
+        /// gcloud was given — as the real one does.
+        Refused4003,
+        /// Any failure that is not a 4003.
+        SomethingElse,
+    }
+
+    /// A fake `gcloud` in its own scratch directory, removed on drop. It
+    /// records its argv in `argv`, then fails after `delay_secs`.
+    struct FakeGcloud {
+        dir: PathBuf,
+    }
+
+    impl FakeGcloud {
+        fn new(says: Says, delay_secs: u32) -> FakeGcloud {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = std::env::temp_dir().join(format!(
+                "lcc-fake-gcloud-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let stderr = match says {
+                Says::Refused4003 => "ERROR: (gcloud.compute.start-iap-tunnel) While checking if a \
+                    connection can be made: Error while connecting [4003: 'failed to connect to \
+                    backend']. (Failed to connect to port $4)",
+                Says::SomethingElse => "ERROR: (gcloud.compute.start-iap-tunnel) something else",
+            };
+            // argv: compute start-iap-tunnel INSTANCE REMOTE_PORT --local-host-port=... …
+            let script = format!(
+                "#!/bin/sh\n\
+                 [ \"$1\" = --probe ] && exit 0\n\
+                 echo \"$*\" > '{argv}'\n\
+                 sleep {delay_secs}\n\
+                 echo \"{stderr}\" >&2\n\
+                 exit 1\n",
+                argv = dir.join("argv").display(),
+            );
+            let bin = dir.join("gcloud");
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fake = FakeGcloud { dir };
+            fake.wait_until_executable();
+            fake
+        }
+
+        fn bin(&self) -> PathBuf {
+            self.dir.join("gcloud")
+        }
+
+        /// Exec the fake once before the code under test does.
+        ///
+        /// Another test thread that forks while `fs::write` holds the file open
+        /// carries that write descriptor until its own exec, and an exec of the
+        /// file in that window fails with ETXTBSY. Here that would surface as
+        /// the shell's "Text file busy" on stderr — a protocol_error the test
+        /// would blame on the code. One successful exec proves no such
+        /// descriptor is left, and none can reappear: ours is closed.
+        fn wait_until_executable(&self) {
+            for _ in 0..100 {
+                match std::process::Command::new(self.bin()).arg("--probe").status() {
+                    Ok(status) if status.success() => return,
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    other => panic!("the fake gcloud does not run: {:?}", other),
+                }
+            }
+            panic!("the fake gcloud stayed busy (ETXTBSY) for a second");
+        }
+
+        /// The argv the fake was started with: proof it ran at all.
+        fn argv(&self) -> String {
+            std::fs::read_to_string(self.dir.join("argv"))
+                .expect("the fake gcloud never ran")
+                .trim()
+                .to_string()
+        }
+
+        /// The local port the fake was handed, read back from its argv.
+        fn local_port(&self) -> u16 {
+            let argv = self.argv();
+            argv.split_whitespace()
+                .find_map(|a| a.strip_prefix("--local-host-port=localhost:"))
+                .unwrap_or_else(|| panic!("no local port in argv: {}", argv))
+                .parse()
+                .unwrap()
+        }
+
+        /// Start a tunnel to `REMOTE` through this fake; it must fail.
+        fn start(&self) -> anyhow::Error {
+            let bin = self.bin();
+            match start_gcloud_with(
+                move || Ok(bin),
+                GcloudIdentity::CliActive,
+                "qa-proj",
+                "us-central1-a",
+                "qa-vm",
+                REMOTE,
+                None,
+            ) {
+                Ok(mut tunnel) => {
+                    let _ = tunnel.stop();
+                    panic!("a gcloud that exits 1 was reported as a tunnel")
+                }
+                Err(e) => e,
+            }
+        }
+    }
+
+    impl Drop for FakeGcloud {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// gcloud dies inside the first second: the "exited before it could
+    /// listen" site.
+    #[test]
+    fn a_4003_from_a_gcloud_that_dies_at_once_names_the_remote_port() {
+        let fake = FakeGcloud::new(Says::Refused4003, 0);
+        let err = fake.start();
+        assert_ne!(fake.local_port(), REMOTE, "the two ports must differ to be told apart");
+        assert_eq!(
+            err.downcast_ref::<TunnelError>(),
+            Some(&TunnelError::BackendUnreachable { port: REMOTE }),
+            "{:#}",
+            err
+        );
+    }
+
+    /// gcloud dies while the listener is being waited for: the "never
+    /// listened" site. Two seconds puts the death past the first check;
+    /// `a_failure_during_the_wait_takes_the_never_listened_site` proves that
+    /// delay really lands there.
+    #[test]
+    fn a_4003_from_a_gcloud_that_dies_during_the_wait_names_the_remote_port() {
+        let fake = FakeGcloud::new(Says::Refused4003, 2);
+        let err = fake.start();
+        assert_ne!(fake.local_port(), REMOTE, "the two ports must differ to be told apart");
+        assert_eq!(
+            err.downcast_ref::<TunnelError>(),
+            Some(&TunnelError::BackendUnreachable { port: REMOTE }),
+            "{:#}",
+            err
+        );
+    }
+
+    /// The negative, and the proof the delayed fake reaches the second site:
+    /// only that site words its error "exited (port N never listened)". The N
+    /// there is the local port, correctly — it is the port that never listened.
+    #[test]
+    fn a_failure_during_the_wait_takes_the_never_listened_site() {
+        let fake = FakeGcloud::new(Says::SomethingElse, 2);
+        let err = fake.start();
+        assert_eq!(err.downcast_ref::<TunnelError>(), None, "{:#}", err);
+        let expected = format!("gcloud tunnel exited (port {} never listened):", fake.local_port());
+        assert!(err.to_string().starts_with(&expected), "{}", err);
+        assert!(err.to_string().contains("something else"), "{}", err);
     }
 }

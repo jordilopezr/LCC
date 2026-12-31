@@ -37,7 +37,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.11.1";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1475522900;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -2131372836;
 
 // Section: executor
 
@@ -2840,7 +2840,7 @@ fn wire__crate__api__resume_instance_client_lib_impl(
         },
     )
 }
-fn wire__crate__api__run_doctor_impl(
+fn wire__crate__api__run_doctor_for_ports_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -2848,7 +2848,7 @@ fn wire__crate__api__run_doctor_impl(
 ) {
     FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "run_doctor",
+            debug_name: "run_doctor_for_ports",
             port: Some(port_),
             mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
         },
@@ -2865,13 +2865,18 @@ fn wire__crate__api__run_doctor_impl(
             let api_project_id = <String>::sse_decode(&mut deserializer);
             let api_zone = <String>::sse_decode(&mut deserializer);
             let api_instance_name = <String>::sse_decode(&mut deserializer);
+            let api_ports = <Vec<u16>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::run_doctor(api_project_id, api_zone, api_instance_name)
-                                .await?;
+                        let output_ok = crate::api::run_doctor_for_ports(
+                            api_project_id,
+                            api_zone,
+                            api_instance_name,
+                            api_ports,
+                        )
+                        .await?;
                         Ok(output_ok)
                     })()
                     .await,
@@ -4823,6 +4828,18 @@ impl SseDecode for Vec<crate::diagnostics::NetworkInterface> {
     }
 }
 
+impl SseDecode for Vec<u16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = vec![];
+        for idx_ in 0..len_ {
+            ans_.push(<u16>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<u8> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -5604,7 +5621,7 @@ fn pde_ffi_dispatcher_primary_impl(
         73 => wire__crate__api__reset_windows_password_impl(port, ptr, rust_vec_len, data_len),
         74 => wire__crate__api__resume_instance_impl(port, ptr, rust_vec_len, data_len),
         75 => wire__crate__api__resume_instance_client_lib_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__run_doctor_impl(port, ptr, rust_vec_len, data_len),
+        76 => wire__crate__api__run_doctor_for_ports_impl(port, ptr, rust_vec_len, data_len),
         77 => wire__crate__api__set_engine_impl(port, ptr, rust_vec_len, data_len),
         78 => wire__crate__api__sftp_cancel_transfer_impl(port, ptr, rust_vec_len, data_len),
         79 => wire__crate__api__sftp_delete_impl(port, ptr, rust_vec_len, data_len),
@@ -7145,6 +7162,16 @@ impl SseEncode for Vec<crate::diagnostics::NetworkInterface> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::diagnostics::NetworkInterface>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<u16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <u16>::sse_encode(item, serializer);
         }
     }
 }

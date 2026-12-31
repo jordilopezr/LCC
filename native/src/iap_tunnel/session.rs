@@ -180,6 +180,37 @@ const CLOSE_BACKEND_UNREACHABLE: u16 = 4003;
 type RelayStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
+/// How long to wait for the Close handshake before giving up on it.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Say goodbye the way Google's own client does, and report whether it got
+/// out in time.
+///
+/// `ws.close(None)` puts an EMPTY Close frame on the wire: tungstenite writes
+/// no payload at all when the frame is `None` (`Frame::close`). gcloud sends
+/// status **1000** instead — `send_close(close_code=CLOSE_STATUS_NORMAL)` in
+/// `iap_tunnel_lightweight_websocket.py`, and the same default in the
+/// `websocket-client` path. A Close with no payload means "no status code was
+/// present", which a peer may read as an abnormal end rather than a clean one.
+///
+/// That difference is the only one left between our goodbye and gcloud's: the
+/// relay subprotocol has four frame tags (DATA, ACK, CONNECT_SUCCESS_SID,
+/// RECONNECT_SUCCESS_ACK) and none of them says "tear this session down", so
+/// the WebSocket Close is the entire vocabulary for it.
+///
+/// Bounded on purpose: a relay that never answers the handshake must not hold
+/// up the disconnect, and the caller aborts shortly after either way.
+async fn close_normally(ws: &mut RelayStream) -> bool {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    let frame = CloseFrame { code: CloseCode::Normal, reason: std::borrow::Cow::Borrowed("") };
+    matches!(
+        tokio::time::timeout(CLOSE_TIMEOUT, ws.close(Some(frame))).await,
+        Ok(Ok(()))
+    )
+}
+
 /// Build the WebSocket client request for `url`, with the relay's auth
 /// header and subprotocol. Shared by `run_session` and `probe` so both go
 /// through the exact same handshake.
@@ -247,7 +278,7 @@ pub async fn probe(target: &TunnelTarget, token: &str) -> Result<(), TunnelError
 
     let result = await_connect_success_within(&mut ws, target, PROBE_TIMEOUT).await;
 
-    let _ = ws.close(None).await;
+    let _ = close_normally(&mut ws).await;
     result
 }
 
@@ -362,6 +393,7 @@ pub async fn run_session(
     target: TunnelTarget,
     local: TcpStream,
     token: String,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), TunnelError> {
     let (mut local_read, mut local_write) = local.into_split();
     let mut policy = AckPolicy::new();
@@ -421,6 +453,7 @@ pub async fn run_session(
             &mut pending,
             &mut outbound,
             is_reconnect,
+            shutdown,
         )
         .await?;
 
@@ -562,6 +595,7 @@ async fn pump(
     pending: &mut Vec<u8>,
     outbound: &mut OutboundBuffer,
     is_reconnect: bool,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<bool, TunnelError> {
     let mut buf = vec![0u8; frame::MAX_DATA_FRAME_SIZE];
 
@@ -574,12 +608,27 @@ async fn pump(
 
     loop {
         tokio::select! {
+            // Told to stop. Say goodbye instead of letting the socket drop:
+            // measured on 2026-11-02, a relay that sees its TCP connection
+            // vanish keeps the session against the VM alive for minutes —
+            // four and counting, with the RDP session still `Active`. The
+            // close is bounded because a relay that will not answer must not
+            // hold up the disconnect; `NativeTunnel::stop` aborts anyway
+            // shortly after, so the worst case is the behaviour we had.
+            _ = shutdown.changed() => {
+                let said_goodbye = close_normally(ws).await;
+                tracing::info!(
+                    said_goodbye,
+                    "told to stop: sent the relay a WebSocket Close"
+                );
+                return Ok(true);
+            }
             read = local_read.read(&mut buf) => {
                 let n = read.map_err(|e| TunnelError::ProtocolError {
                     detail: format!("local read failed: {}", e),
                 })?;
                 if n == 0 {
-                    let _ = ws.close(None).await;
+                    let _ = close_normally(ws).await;
                     return Ok(true);
                 }
                 for chunk in frame::chunks(&buf[..n]) {
@@ -661,8 +710,7 @@ async fn pump(
 #[cfg(test)]
 pub(crate) mod test_relay {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     /// A connected client/server `RelayStream` pair over loopback. Lets the
     /// probe's second half be driven with a scripted relay — no network, no TLS.
@@ -703,7 +751,15 @@ pub(crate) mod test_relay {
             let bytes = match server.next().await {
                 None => return "stream ended",
                 Some(Err(_)) => return "stream error",
-                Some(Ok(Message::Close(_))) => return "close frame",
+                // The code matters, not just the frame: gcloud sends 1000
+                // and an empty Close is what we used to send.
+                Some(Ok(Message::Close(Some(f))))
+                    if f.code
+                        == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal =>
+                {
+                    return "close 1000"
+                }
+                Some(Ok(Message::Close(_))) => return "close without 1000",
                 Some(Ok(Message::Binary(b))) => b,
                 Some(Ok(_)) => continue,
             };
@@ -720,13 +776,24 @@ pub(crate) mod test_relay {
     }
 
     /// Serve one accepted local socket the way `run_session` does — the real
-    /// `pump` — but against `echo_relay` instead of Google's. `relay_closed`
-    /// flips when the relay side sees its WebSocket end.
-    pub(crate) async fn serve_with_echo_relay(socket: TcpStream, relay_closed: Arc<AtomicBool>) {
+    /// `pump` — but against `echo_relay` instead of Google's. `relay_ended`
+    /// records *how* the relay side saw its WebSocket end: `"close frame"`
+    /// when the client said goodbye, `"stream ended"` when the connection
+    /// just vanished under it.
+    ///
+    /// It used to be a bool, which flipped either way. That is exactly the
+    /// distinction the shutdown arm in `pump` exists to make, so a bool left
+    /// the only interesting property untested: the guard passed just as
+    /// happily when `stop()` aborted the session without a word.
+    pub(crate) async fn serve_with_echo_relay(
+        socket: TcpStream,
+        relay_ended: Arc<Mutex<Option<&'static str>>>,
+        mut rx: tokio::sync::watch::Receiver<bool>,
+    ) {
         let (mut client_ws, server_ws) = relay_pair().await;
         tokio::spawn(async move {
-            echo_relay(server_ws).await;
-            relay_closed.store(true, Ordering::SeqCst);
+            let reason = echo_relay(server_ws).await;
+            *relay_ended.lock().unwrap() = Some(reason);
         });
         let (mut local_read, mut local_write) = socket.into_split();
         let mut policy = AckPolicy::new();
@@ -742,6 +809,7 @@ pub(crate) mod test_relay {
             &mut pending,
             &mut outbound,
             false,
+            &mut rx,
         )
         .await;
     }
@@ -962,6 +1030,63 @@ mod tests {
         assert_eq!(outbound.bytes_to_resend(10), Vec::<u8>::new());
     }
 
+    /// Disconnecting must TELL the relay, not just drop the socket under it.
+    ///
+    /// Measured on a real VM on 2026-11-02, with ten snapshots thirty seconds
+    /// apart taken from inside the VM: four minutes and eleven seconds after
+    /// `Stopping tunnel`, the relay's connection to port 3389 was still
+    /// `Established` and the RDP session still `Active`. `stop()` sent its
+    /// signal and aborted the accept loop in the same breath, so no session
+    /// ever reached a point where it could say goodbye — exactly the case
+    /// `NativeTunnel::stop`'s own comment said to fix if it were ever seen.
+    #[tokio::test]
+    async fn a_session_told_to_stop_says_goodbye_to_the_relay() {
+        use std::time::Duration;
+
+        let (mut client_ws, server_ws) = relay_pair().await;
+        let relay = tokio::spawn(echo_relay(server_ws));
+
+        let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = local_listener.local_addr().unwrap();
+        let (app, accepted) = tokio::join!(TcpStream::connect(addr), local_listener.accept());
+        let _app = app.unwrap();
+        let (local, _) = accepted.unwrap();
+
+        let (shutdown, mut rx) = tokio::sync::watch::channel(false);
+        let session = tokio::spawn(async move {
+            let (mut local_read, mut local_write) = local.into_split();
+            let mut policy = AckPolicy::new();
+            let mut sid = None;
+            let mut pending = Vec::new();
+            let mut outbound = OutboundBuffer::new();
+            pump(
+                &mut client_ws,
+                &mut local_read,
+                &mut local_write,
+                &mut policy,
+                &mut sid,
+                &mut pending,
+                &mut outbound,
+                false,
+                &mut rx,
+            )
+            .await
+        });
+
+        // The client stays connected: this is a disconnect ordered from LCC,
+        // not a client going away.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shutdown.send(true).unwrap();
+
+        let ended = tokio::time::timeout(Duration::from_secs(2), session)
+            .await
+            .expect("the session ignored the order to stop")
+            .unwrap();
+        assert!(matches!(ended, Ok(true)), "an ordered stop is a clean end, not a drop to reconnect from");
+        let relay_saw = tokio::time::timeout(Duration::from_secs(2), relay).await.unwrap().unwrap();
+        assert_eq!(relay_saw, "close 1000", "the relay must be told the session is over, with gcloud's status 1000");
+    }
+
     /// Nothing inside a session bounds its life but its client: held open it
     /// keeps forwarding, closed it ends at once and tells the relay. That is
     /// why `NativeTunnel::stop()` has to cut sessions itself — see its doc.
@@ -984,6 +1109,9 @@ mod tests {
             let mut sid = None;
             let mut pending = Vec::new();
             let mut outbound = OutboundBuffer::new();
+            // Este ayudante no prueba el apagado: un canal propio que
+            // nadie dispara deja esa rama inactiva.
+            let (_shutdown, mut rx) = tokio::sync::watch::channel(false);
             pump(
                 &mut client_ws,
                 &mut local_read,
@@ -993,6 +1121,7 @@ mod tests {
                 &mut pending,
                 &mut outbound,
                 false,
+                &mut rx,
             )
             .await
         });
@@ -1020,6 +1149,6 @@ mod tests {
             .unwrap();
         assert!(matches!(ended, Ok(true)), "a client closing is a clean end, not a drop to reconnect from");
         let relay_saw = tokio::time::timeout(Duration::from_secs(2), relay).await.unwrap().unwrap();
-        assert_eq!(relay_saw, "close frame", "the relay must be told, not left to time out");
+        assert_eq!(relay_saw, "close 1000", "the relay must be told, not left to time out");
     }
 }
